@@ -2404,6 +2404,8 @@ export class WorkbenchApp extends LitElement {
     .session:hover { background: var(--pi-surface-hover); }
     .session small { color: var(--pi-muted); }
     .error, .chat-error { color: var(--pi-danger); }
+    /* A window-wide notice is a bar with its own gutter, not loose text against the window edge. */
+    .stage > .error { flex: 0 0 auto; padding: 6px 12px; border-bottom: 1px solid var(--pi-border-muted); background: color-mix(in srgb, var(--pi-danger) 8%, var(--pi-bg)); font-size: 13px; line-height: 1.4; }
     .chat-shell { height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
     /* In the tab row the Chat menu keeps its natural width: only the tabs shrink and scroll. */
     .chat-tools { flex: none; display: flex; align-items: center; gap: 4px; }
