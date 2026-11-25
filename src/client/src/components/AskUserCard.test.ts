@@ -163,6 +163,36 @@ describe("ask-user-card live form", () => {
     expect(onSubmit).toHaveBeenCalledWith("ask-1", { revision: "r1", answers: [{ id: "fix", values: [], otherText: "Rename it first" }] });
   });
 
+  it("variant A cards a short decision, lists a long one, and opens Custom's field below the cards", async () => {
+    const long = "x".repeat(41);
+    const card = await mountOpenAsk(openAsk([
+      question("short", "Land it?", [option("yes", "Yes, go"), option("no", "Change it")]),
+      question("five", "Pick one", ["a", "b", "c", "d", "e"].map((value) => option(value, value))),
+      question("long", "Which?", [option("l", long), option("s", "Short")]),
+    ]));
+    const root = renderRoot(card);
+    const layouts = [...root.querySelectorAll(".options")].map((options) => options.getAttribute("data-option-layout"));
+    expect(layouts).toEqual(["cards", "list", "list"]);
+    const [short] = root.querySelectorAll("fieldset");
+    inputWithValue(root, "__pi_web_other__").click();
+    await card.updateComplete;
+    expect(short?.querySelector(".options.cards + .other-answer")).not.toBeNull();
+  });
+
+  it("variant B cards every choice question, a long label marking long cards", async () => {
+    AskUserCard.optionLayout = "cards";
+    try {
+      const card = await mountOpenAsk(openAsk([
+        question("five", "Pick one", ["a", "b", "c", "d", "e"].map((value) => option(value, value))),
+        question("long", "Which?", [option("l", "x".repeat(41)), option("s", "Short")]),
+      ]));
+      const layouts = [...renderRoot(card).querySelectorAll(".options")].map((options) => options.getAttribute("data-option-layout"));
+      expect(layouts).toEqual(["cards", "long-cards"]);
+    } finally {
+      AskUserCard.optionLayout = "rule";
+    }
+  });
+
   it("edits a proposed option in its own row into the custom answer for single and multi-select questions", async () => {
     const onSubmit = vi.fn<AskUserSubmitCallback>();
     const card = await mountOpenAsk(openAsk([

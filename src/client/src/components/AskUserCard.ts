@@ -43,6 +43,18 @@ import type { ChatContentRendering } from "../formatting/contentRendering";
 const PENCIL_ICON = svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path><path d="m15 5 4 4"></path></svg>`;
 const UNDO_ICON = svg`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 14 4 9l5-5"></path><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"></path></svg>`;
 
+/** Trial switch for option cards: "rule" (variant A) cards only short decisions, "cards" (variant B) cards every choice question. */
+export type OptionLayout = "rule" | "cards";
+const CARD_LABEL_MAX = 40;
+
+/** How a choice question lays out its options: a list, cards in a row, or cards whose long labels take a phone row each. */
+export function optionLayoutFor(question: AskUserQuestion, layout: OptionLayout): "list" | "cards" | "long-cards" {
+  if (question.options.length === 0) return "list";
+  const long = question.options.some((option) => option.label.length > CARD_LABEL_MAX);
+  if (layout === "cards") return long ? "long-cards" : "cards";
+  return question.options.length <= 4 && !long ? "cards" : "list";
+}
+
 /** "updated 5 min ago"-style age of an ISO timestamp. */
 export function updatedAgo(iso: string, now = Date.now()): string {
   const minutes = Math.floor((now - new Date(iso).getTime()) / 60_000);
@@ -72,6 +84,9 @@ interface DisplayedRecordAnswer {
  */
 @customElement("ask-user-card")
 export class AskUserCard extends LitElement {
+  /** shortcut: a trial switch flipped in code or by the screenshot harness; becomes a decision, not a setting, after the trial. */
+  static optionLayout: OptionLayout = "rule";
+
   constructor() {
     super();
     stylesheetIntegrationCapability.createController(this);
@@ -223,6 +238,8 @@ export class AskUserCard extends LitElement {
     const inlineEdit = customSelected ? ownEntry(this.inlineEdits, question.id)?.value : undefined;
     const inputType = question.multiple === true ? "checkbox" : "radio";
     const customOption = customLabelledOption(question);
+    const layout = optionLayoutFor(question, AskUserCard.optionLayout);
+    const cards = layout !== "list";
     const customField = customSelected && inlineEdit === undefined ? html`
       <div class="other-answer">
         <span aria-hidden="true">Custom answer</span>
@@ -247,7 +264,7 @@ export class AskUserCard extends LitElement {
         />
         ${this.renderOptionCopy(choice)}
       </label>
-      ${customField}
+      ${cards ? null : customField}
     `;
     return html`
       <fieldset
@@ -262,7 +279,7 @@ export class AskUserCard extends LitElement {
         </legend>
         ${this.renderDetail(question.detail, detailId)}
         ${(question.kind ?? "choice") !== "choice" ? this.renderTypedField(question, index, answer) : html`
-        <div class="options">
+        <div class=${cards ? "options cards" : "options"} data-option-layout=${layout}>
           ${question.options.map((option) => option === customOption ? customChoice(option) : option.value === inlineEdit ? this.renderInlineEdit(question, index, option.label, answer?.otherText ?? "") : html`
             <div class="option-row">
               <label class="option">
@@ -286,6 +303,7 @@ export class AskUserCard extends LitElement {
           `)}
           ${customOption !== undefined ? null : freeTextOnly ? customField : customChoice({ label: "Custom" })}
         </div>
+        ${cards ? customField : null}
         `}
         ${sendOne ? html`
           <div class="question-actions">
@@ -940,6 +958,16 @@ export class AskUserCard extends LitElement {
     }
     .option:hover, :where(.option-row:hover) > .option { background: var(--pi-surface-hover); }
     .option:has(input:checked) { background: var(--pi-selection-bg); }
+    /* Option cards (trial): side by side, the automatic Custom a small last card; its field opens below the row. */
+    .options.cards { display: flex; flex-wrap: wrap; gap: 8px; margin-inline-start: 0; }
+    .options.cards > * { flex: 1 1 0; min-width: 0; }
+    .options.cards > .other-option { flex: 0 0 auto; }
+    .options.cards > .inline-edit { flex-basis: 100%; }
+    .options.cards .option { height: 100%; border: 1px solid var(--pi-border-muted); background: var(--pi-surface); }
+    .options.cards .option:hover, .options.cards :where(.option-row:hover) > .option { background: var(--pi-surface-hover); }
+    .options.cards .option:has(input:checked) { border-color: var(--pi-accent); background: var(--pi-selection-bg); }
+    .options.cards .option-row > .option { padding-inline-end: 32px; }
+    .options.cards + .other-answer { padding: 8px 0 4px; }
     input { margin: 2px 0 0; accent-color: var(--pi-accent); }
     input:focus-visible, button:focus-visible, ask-markdown-field:focus-within { outline: 2px solid var(--pi-accent); outline-offset: 2px; }
     .option-copy { min-width: 0; display: grid; gap: 0; }
@@ -1069,6 +1097,8 @@ export class AskUserCard extends LitElement {
     .draft-note { color: var(--pi-warning); font-size: 11px; }
     @container (max-width: 580px) {
       .card { --ask-end: 12px; }
+      .options.cards > *, .options.cards > .other-option { flex: 0 0 calc(50% - 4px); }
+      .options.cards[data-option-layout="long-cards"] > .option-row { flex-basis: 100%; }
       /* The note takes the bar's first line; Keep context open and the buttons share the second. */
       .form-footer > ask-markdown-field.ask-note { flex-basis: 100%; }
       .keep-context { margin-inline-end: auto; }
