@@ -6,6 +6,7 @@ import { ACTIVITY_STATUS_KEY, BACKGROUND_BASH_STATUS_KEY, delegateOutcome, parse
 import { gridPage, gridPageCount, gridPageLead, NO_WORKSTREAM_KEY, windowGroups, workstreamKey, workstreamTabTarget, type ChatGroup, type WindowChat, type WindowLayout, type WorkbenchWindow } from "../workbenchWindows";
 import { WORKSTREAM_TINT_PERCENTAGES, WorkstreamColorController, workstreamAccentColor } from "../workstreamColor";
 import { renderBuiltinTabIcon } from "./tabIcons";
+import "./WorkbenchUsagePanel";
 
 export type ChatTabStatus = "needs" | "running" | "waiting" | "shell" | "done" | "idle";
 
@@ -243,6 +244,7 @@ export class WorkbenchWindowTabs extends LitElement {
             </div>`}
           <slot name="tools"></slot>
           <div class="actions">
+            <workbench-usage-panel></workbench-usage-panel>
             <button class="add" title="Open or start a Chat (⌘T)" aria-pressed=${this.selected === undefined} @click=${() => { this.emit("window-home", undefined); }}>${renderBuiltinTabIcon("plus")}Add</button>
             <div class="segmented" role="group" aria-label="Layout" title="Toggle layout (⌃G)">
               ${(["grid", "tabs"] as const).map((layout) => html`<button aria-pressed=${String(window.layout === layout)} @click=${() => { if (window.layout !== layout) this.emit("window-layout", { layout }); }}>${layout === "grid" ? "Grid" : "Tabs"}</button>`)}
@@ -272,6 +274,7 @@ export class WorkbenchWindowTabs extends LitElement {
           </div>
           <slot name="tools"></slot>
           <div class="actions">
+            <workbench-usage-panel></workbench-usage-panel>
             <button class="add" title="Open or start a Chat (⌘T)" aria-pressed=${this.selected === undefined} @click=${() => { this.emit("window-home", undefined); }}>${renderBuiltinTabIcon("plus")}Add</button>
           </div>
         </div>
