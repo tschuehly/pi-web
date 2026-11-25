@@ -253,7 +253,7 @@ export const promptEditorLayoutStyles = css`
   @layer pi-web-base {
   :host { position: relative; z-index: 5; display: block; color: var(--pi-text); font: 14px var(--pi-font, system-ui, sans-serif); }
   /* One surface: the top rule is the composer's only boundary (and its resize edge); it turns accent while typing. */
-  footer { --composer-control-size: 24px; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 2px 10px 6px; border-top: 1px solid var(--pi-border); container: composer / inline-size; }
+  footer { --composer-control-size: 24px; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 2px var(--composer-padding-inline, 10px) 6px; border-top: 1px solid var(--pi-border); container: composer / inline-size; }
   footer.shell-mode { border-top-color: var(--pi-success); background: var(--pi-success-bg); }
   .editor-resize-handle { position: absolute; z-index: 4; top: -4px; right: 0; left: 0; height: 8px; cursor: ns-resize; touch-action: none; }
   .editor-resize-handle:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: -2px; }

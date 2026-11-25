@@ -2429,7 +2429,9 @@ export class WorkbenchApp extends LitElement {
     .chat-column[question-drawer-open] > .composer-area { flex: 1 1 0; }
     /* Zero basis: the transcript takes what is left, so the question chips and drawer never shrink for it. */
     chat-view { flex: 1 1 0; min-height: 0; overflow: hidden; }
-    prompt-editor { flex: 0 0 auto; }
+    /* The composer's text starts on the transcript's text column (2px rail + 20px gutter). */
+    prompt-editor { flex: 0 0 auto; --composer-padding-inline: 22px; }
+    @media (max-width: 600px) { prompt-editor { --composer-padding-inline: 18px; } }
     .files-toggle { flex: 0 0 auto; }
     .files-toggle[aria-expanded="true"], .files-toggle[aria-expanded="true"] svg { color: var(--pi-accent); }
     .files-divider { position: relative; z-index: 2; flex: 0 0 8px; background: var(--pi-border-muted); cursor: col-resize; touch-action: none; }

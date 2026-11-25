@@ -7,8 +7,8 @@ import { css } from "lit";
  */
 export const promptEditorIntegrationStyles = css`
   footer:has(.cm-editor.cm-focused) { border-top-color: var(--pi-accent); }
-  textarea { box-sizing: border-box; width: 100%; min-height: 44px; max-height: min(220px, var(--prompt-editor-maximum-height, 220px)); overflow: hidden; border: 0; border-radius: 0; background: transparent; color: var(--pi-text); font: var(--pi-control-font-size, 16px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); }
-  .markdown-editor .cm-editor { box-sizing: border-box; width: 100%; min-height: 44px; max-height: min(220px, var(--prompt-editor-maximum-height, 220px)); overflow: hidden; border: 0; border-radius: 0; background: transparent; color: var(--pi-text); font: var(--pi-control-font-size, 16px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); }
+  textarea { box-sizing: border-box; width: 100%; min-height: 36px; max-height: min(220px, var(--prompt-editor-maximum-height, 220px)); overflow: hidden; border: 0; border-radius: 0; background: transparent; color: var(--pi-text); font: var(--pi-control-font-size, 16px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); }
+  .markdown-editor .cm-editor { box-sizing: border-box; width: 100%; min-height: 36px; max-height: min(220px, var(--prompt-editor-maximum-height, 220px)); overflow: hidden; border: 0; border-radius: 0; background: transparent; color: var(--pi-text); font: var(--pi-control-font-size, 16px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); }
   .markdown-editor .cm-scroller { max-height: min(220px, var(--prompt-editor-maximum-height, 220px)); overflow-y: auto; font-family: var(--pi-control-font-family, system-ui, sans-serif); line-height: 1.4; }
   .markdown-editor-manual-height .cm-editor { height: var(--prompt-editor-manual-height); max-height: var(--prompt-editor-maximum-height); }
   .markdown-editor-manual-height .cm-scroller { height: 100%; max-height: none; }

@@ -229,7 +229,7 @@ describe("PromptEditor resize handle", () => {
 
   it("puts the invisible pointer target on the top border while retaining a visible keyboard focus indicator", () => {
     const promptCss = promptEditorStyles.cssText;
-    expect(promptCss).toMatch(/footer\s*\{[^}]*padding:\s*2px 10px 6px/);
+    expect(promptCss).toMatch(/footer\s*\{[^}]*padding:\s*2px var\(--composer-padding-inline, 10px\) 6px/);
     expect(promptCss).toMatch(/\.editor-resize-handle\s*\{[^}]*top:\s*-4px;[^}]*height:\s*8px;[^}]*cursor:\s*ns-resize/);
     expect(promptCss).not.toMatch(/\.editor-resize-handle::after/);
     expect(promptCss).toMatch(/\.editor-resize-handle:focus-visible\s*\{[^}]*outline:/);
