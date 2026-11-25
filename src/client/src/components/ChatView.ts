@@ -1089,16 +1089,19 @@ export class ChatView extends LitElement {
       --ui-disclosure-marker-inset: calc((var(--rail-pad) - 12px) / 2);
       --ask-card-border: 0; --ask-card-radius: 0; --ask-card-bg: var(--pi-bg);
     }
+    /* Phones give the gutter back to the text; WorkbenchApp moves the composer's text edge with it. */
+    @media (max-width: 600px) { :host([workbench]) { --rail-pad: 16px; } }
     :host([workbench][dense]) { --rail-pad: 16px; --rail-gap: 4px; }
     :host([workbench]) :is(.chat-content, .exchange-history-body) > :is(.msg, .notice-fold, .exchange-boundary, ask-user-card),
     :host([workbench]) .exchange-history > summary,
     :host([workbench]) .visible-events > .group-body > .group-msg {
       --ui-activity-edge-width: 0px; --ui-transcript-bg: var(--pi-bg);
-      position: relative; box-sizing: border-box; margin-inline: 0; margin-block-end: 0; border: 0; border-inline-start: 3px solid var(--rail-tone, var(--pi-border)); border-radius: 0; background: transparent;
+      position: relative; box-sizing: border-box; margin-inline: 0; margin-block-end: 0; border: 0; border-inline-start: 2px solid var(--rail-tone, var(--pi-border)); border-radius: 0; background: transparent;
     }
     :host([workbench]) :is(.chat-content, .exchange-history, .exchange-history-body, .visible-events > .group-body) > * + * { margin-block-start: var(--rail-gap); }
     :host([workbench]) .msg.user { --rail-tone: var(--pi-accent); }
-    :host([workbench]) .msg.assistant { --rail-tone: var(--pi-text-secondary); }
+    /* The owner's turns carry the accent; answers recede to the neutral rail so the turn boundary reads at a glance. */
+    :host([workbench]) .msg.assistant { --rail-tone: var(--pi-border); }
     :host([workbench]) :is(.msg, .group-msg).error, :host([workbench]) .group-msg:has(tool-execution-view[data-status="error"], .tool-result.error) { --rail-tone: var(--pi-danger); }
     :host([workbench]) :is(.msg.ask-user-record-shell, ask-user-card) { --rail-tone: var(--pi-warning); }
     :host([workbench]) :is(.msg.notice-line, .notice-fold, .exchange-boundary) { --rail-tone: var(--pi-border-muted); }
@@ -1106,6 +1109,8 @@ export class ChatView extends LitElement {
     :host([workbench]) .msg { --ui-transcript-inline-start: 0px; padding-inline: var(--rail-pad); }
     :host([workbench]) :is(.msg.event-group, .msg.conversation-layout, .msg.tool-execution-shell, .msg.ask-user-record-shell) { --ui-transcript-inline-start: var(--rail-pad); padding: 0; }
     :host([workbench]) .conversation-body { --ui-transcript-inline-start: 0px; padding: var(--pi-message-padding, 10px) var(--rail-pad); }
+    /* A readable line length on wide single-Chat windows; tiles are narrower and never reach it. */
+    :host([workbench]) .conversation-body > formatted-text { max-width: 760px; }
     :host([workbench]) .exchange-boundary { padding-inline: var(--rail-pad); }
     :host([workbench]) .exchange-history > summary { padding-inline: var(--rail-pad) 12px; }
     :host([workbench]) .msg.event-group > summary, :host([workbench]) :is(.tool-fold, .notice-fold) > summary { padding-inline-start: var(--rail-pad); }
@@ -1116,8 +1121,8 @@ export class ChatView extends LitElement {
     :host([workbench]) details.notice > formatted-text { margin-inline-start: 0; }
     :host([workbench]) :is(.goal-lifecycle, .background-bash-card) { border-inline-start: 0; padding-inline: 0; background: transparent; }
     :host([workbench]) .conversation-content > .msg-header.conversation-header { inset-block-end: 4px; inset-inline-end: 6px; }
-    :host([workbench]) .msg-heading { display: flex; align-items: baseline; gap: 5px; min-width: 0; margin-bottom: 6px; overflow: hidden; color: var(--pi-muted); font-size: 12px; white-space: nowrap; }
-    .msg-role { font-weight: normal; text-transform: uppercase; color: var(--pi-text-secondary); }
+    :host([workbench]) .msg-heading { display: flex; align-items: baseline; gap: 6px; min-width: 0; margin-bottom: 4px; overflow: hidden; color: var(--pi-muted); font-size: 12px; white-space: nowrap; }
+    .msg-role { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--pi-text-secondary); }
     .msg.user .msg-role { color: var(--pi-accent); }
     .msg-time { min-width: 0; overflow: hidden; color: var(--pi-dim); font-size: 11px; text-overflow: ellipsis; }
     .scroll-to-bottom { position: absolute; left: 50%; bottom: 12px; z-index: 21; display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 1px solid var(--pi-border); border-radius: 50%; background: var(--pi-bg-overlay, var(--pi-surface)); color: var(--pi-text); box-shadow: 0 4px 12px var(--pi-shadow); transform: translateX(-50%); cursor: pointer; }
