@@ -966,7 +966,10 @@ export class AskUserCard extends LitElement {
     .options.cards .option { height: 100%; border: 1px solid var(--pi-border-muted); background: var(--pi-surface); }
     .options.cards .option:hover, .options.cards :where(.option-row:hover) > .option { background: var(--pi-surface-hover); }
     .options.cards .option:has(input:checked) { border-color: var(--pi-accent); background: var(--pi-selection-bg); }
-    .options.cards .option-row > .option { padding-inline-end: 32px; }
+    .options.cards .option-row > .option { padding-inline-end: 0; }
+    .options.cards .edit-option { top: 4px; right: 4px; }
+    .options.cards .option-label { display: grid; }
+    .options.cards .recommended { order: -1; width: fit-content; margin: 0 0 4px; }
     .options.cards + .other-answer { padding: 8px 0 4px; }
     input { margin: 2px 0 0; accent-color: var(--pi-accent); }
     input:focus-visible, button:focus-visible, ask-markdown-field:focus-within { outline: 2px solid var(--pi-accent); outline-offset: 2px; }
