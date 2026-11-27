@@ -570,6 +570,13 @@ export class DurableChatService {
   readonly #upgrades = new Map<string, Promise<string | undefined>>();
   /** Chats an automatic upgrade is checking or restarting. */
   readonly #autoUpgrading = new Set<string>();
+  /**
+   * Whether each family's last host status, as this daemon saw it, would let B restart it at once (`restartSafe` and a
+   * conditional close): a host started for it may start on the current code. Unknown (a restarted daemon): on its pin.
+   */
+  readonly #lastRestartSafe = new Map<string, boolean>();
+  /** Chats whose Cancel of B is opening their host: a host it starts stays on its pin, declined first. */
+  readonly #cancelling = new Set<string>();
   /** When each connected family last opened or sent an event: its idle window starts there. */
   readonly #lastActive = new Map<string, number>();
 
@@ -795,6 +802,7 @@ export class DurableChatService {
   async status(ref: SessionRouteRef): Promise<ClientSessionStatus> {
     const connection = await this.#for(ref);
     const { result } = await connection.request("status");
+    this.#lastRestartSafe.set(ref.id, connection.closeIfRestartSafe && restartSafe(hostStatus(result)));
     return { ...this.#withWorkingMode(ref.id, browserStatus(hostStatus(result), connection), connection), sessionId: ref.id };
   }
 
@@ -1657,7 +1665,8 @@ export class DurableChatService {
    */
   async upgradeHost(ref: SessionRouteRef, mode: "quiet" | "now" | "cancel" = "quiet"): Promise<ClientSessionStatus> {
     const record = this.#record(ref);
-    const connection = await this.#for(ref);
+    if (mode === "cancel") this.#cancelling.add(record.id);
+    const connection = await this.#for(ref).finally(() => this.#cancelling.delete(record.id));
     // A second click while the family moves gets that upgrade's outcome, not another restart.
     const running = this.#upgrades.get(record.id);
     if (running !== undefined && mode !== "cancel") {
@@ -2003,7 +2012,17 @@ export class DurableChatService {
     // current code at once (one start, no old host); an upgrade in progress (its rollback, `#recoverUpgrade`) keeps its pin.
     let movedTo: string | undefined;
     const startOnCurrent = (code: { entry: string; current: string }) => {
-      if (this.deps.locator.durable(record.id)?.upgrade !== undefined || this.#autoUpgrade(record.id, code) !== "restart") return false;
+      if (this.#cancelling.has(record.id)) {
+        this.deps.locator.setUpgradeState(record.id, "upgradeDeclined", code.current);
+        return false;
+      }
+      // Only when B would restart it as soon as it started on its pin: nothing queued, running or waiting for quiet.
+      if (
+        this.deps.locator.durable(record.id)?.upgrade !== undefined
+        || this.#lastRestartSafe.get(record.id) !== true
+        || this.#autoUpgrade(record.id, code) !== "restart"
+      )
+        return false;
       this.deps.logger?.info?.({ sessionId: record.id, from: code.entry, to: code.current }, "upgrade-restart: starting Durable Chat host on current code");
       movedTo = code.current;
       return true;
@@ -2023,8 +2042,10 @@ export class DurableChatService {
       },
       () => this.deps.events.currentSeq(record.id),
       (error) => {
-        // Only this host's entry: during Upgrade now the map already holds the handover to the next host.
-        if (this.#connections.get(record.id) === started) this.#connections.delete(record.id);
+        // Only this host's entry: during Upgrade now the map already holds the handover to the next host. A current-code
+        // start that failed (its pin never moved) stays the entry until its fallback replaces it: no open retries it.
+        const fallingBack = movedTo !== undefined && this.deps.locator.durable(record.id)?.hostEntry !== movedTo;
+        if (this.#connections.get(record.id) === started && !fallingBack) this.#connections.delete(record.id);
         this.deps.logger?.warn({ sessionId: record.id, err: error }, "Durable Chat host exited");
         void this.#unread(record, "closed");
         this.#streaming.delete(record.id);
@@ -2555,6 +2576,7 @@ export class DurableChatService {
       else this.#streaming.delete(sessionId);
       // A reviewer that went idle takes the live review digest that waited for it.
       if (!event.status.isStreaming && record.reviewing !== undefined) void this.#sendDigest(record.reviewing);
+      this.#lastRestartSafe.set(sessionId, connection.closeIfRestartSafe && restartSafe(event.status));
       if (connection.upgradePending && restartSafe(event.status)) void this.upgradePendingHosts(sessionId);
       const status = { ...this.#withWorkingMode(sessionId, browserStatus(event.status, connection), connection), sessionId };
       this.deps.events.publish(sessionId, { type: "status.update", status }, scope);

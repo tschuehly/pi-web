@@ -268,10 +268,8 @@ class LaunchdHost extends EventEmitter implements DurableHostProcess {
     for (;;) {
       try {
         // A new owner of the store: a later epoch than any host this family had.
-        if (await this.#attach(socket, (ready) => previousEpoch === undefined || ready.ownerEpoch > previousEpoch, true)) {
-          this.context.locator.setHostEntry(this.record.id, entry);
-          return;
-        }
+        // `#attach` records the host with its pin (`entry`) in one write.
+        if (await this.#attach(socket, (ready) => previousEpoch === undefined || ready.ownerEpoch > previousEpoch, true)) return;
         throw new Error("the started host did not prove a new owner epoch");
       } catch (error) {
         if (!(error instanceof NotListening) || Date.now() > deadline)
@@ -374,7 +372,7 @@ class LaunchdHost extends EventEmitter implements DurableHostProcess {
         revision: proven.revision,
         ownerEpoch: proven.ownerEpoch,
         pid: proven.pid,
-      } satisfies DurableHostAttachment);
+      } satisfies DurableHostAttachment, this.#entry);
     this.emit("message", message);
     // Lines that arrived with the handshake, then the rest.
     socket.emit("data", buffer);

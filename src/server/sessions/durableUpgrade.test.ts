@@ -183,6 +183,11 @@ function setup(
     const fail = entry === current ? options.failCurrent === true : options.failPin === true;
     // A newer host that fails after migrating the store, before it is ready.
     if (fail) writeFileSync(join(storeDir, "session.sqlite"), "migrated");
+    // As the launchd launcher: the pin moves only once the started host proved itself (just before its ready message).
+    if (!fail)
+      queueMicrotask(() => {
+        locator.setHostEntry(chat.id, entry);
+      });
     const host = new Fake(
       { entry, current },
       () => {
@@ -190,7 +195,6 @@ function setup(
       },
       fail,
     );
-    if (!fail) locator.setHostEntry(chat.id, entry);
     host.resumeError = entry === current && options.failResume === true;
     host.fullAccessDigest = launched?.fullAccessDigest;
     host.digestArgs = fullAccessDigestArgs(launched?.fullAccessDigest, entry);
@@ -216,6 +220,12 @@ function setup(
       now += IDLE_HOST_CLOSE_MS;
     },
   };
+}
+
+/** The family's host exits by itself (a crash, a kill): the daemon still runs and remembers its last status. */
+async function gone(s: ReturnType<typeof setup>): Promise<void> {
+  s.hosts.at(-1)?.kill();
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
 describe("seamless upgrade orchestration", () => {
@@ -378,9 +388,13 @@ describe("seamless upgrade orchestration", () => {
   it("B at start: a family no host runs that B would move starts once on the current code; one it would not, or whose current code fails, starts on its pin", async () => {
     ROOT = mkdtempSync(join(tmpdir(), "durable-upgrade-"));
     const [a, b] = [revision("rev-a", "1.5.2"), revision("rev-b", "1.5.2")];
+    // A daemon that never saw the family's status does not know what its store would restore: it starts on its pin.
     const moves = setup(a, b, { autoUpgrade: true, startOnCurrent: true });
+    expect((await moves.durable.status(moves.ref)).durableHostPin?.pending).toBe(true);
+    // Its host, last seen with nothing queued or running, is gone: the next open starts it once on the current code.
+    await gone(moves);
     expect((await moves.durable.status(moves.ref)).durableHostPin).toBeUndefined();
-    expect(moves.hosts.map((host) => host.code.entry)).toEqual([b]);
+    expect(moves.hosts.map((host) => host.code.entry)).toEqual([a, b]);
     expect(moves.locator.durable(moves.ref.id)?.hostEntry).toBe(b);
     await moves.durable.dispose();
 
@@ -403,11 +417,73 @@ describe("seamless upgrade orchestration", () => {
     ROOT = mkdtempSync(join(tmpdir(), "durable-upgrade-"));
     const [pin, current] = [revision("rev-a", "1.5.2"), revision("rev-b", "1.5.2")];
     const fails = setup(pin, current, { autoUpgrade: true, startOnCurrent: true, failCurrent: true });
-    expect((await fails.durable.status(fails.ref)).durableHostPin).toMatchObject({ revision: "rev-a", current: "rev-b" });
-    expect(fails.hosts.map((host) => host.code.entry)).toEqual([current, pin]);
+    await fails.durable.status(fails.ref);
+    await gone(fails);
+    const first = fails.durable.status(fails.ref);
+    // Blocker 3: an open between the failed host's exit and the fallback joins that open, never retries the current code.
+    let second: ReturnType<typeof fails.durable.status> | undefined;
+    fails.hosts.at(-1)?.on("exit", () => {
+      second = fails.durable.status(fails.ref);
+    });
+    expect((await first).durableHostPin).toMatchObject({ revision: "rev-a", current: "rev-b" });
+    expect((await second)?.durableHostPin).toMatchObject({ revision: "rev-a", current: "rev-b" });
+    expect(fails.hosts.map((host) => host.code.entry)).toEqual([pin, current, pin]);
     expect(fails.locator.durable(fails.ref.id)?.hostEntry).toBe(pin);
     expect(fails.locator.durable(fails.ref.id)?.upgradeDeclined).toBe(current);
     await fails.durable.dispose();
+  });
+
+  it("B at start: a host last seen with queued input or running children reopens on its pin, as B would wait for quiet", async () => {
+    for (const busy of [{ pendingMessageCount: 1 }, { extensionStatuses: { "pi-workbench:activity": JSON.stringify({ items: [{ id: "child" }] }) } }]) {
+      if (ROOT !== "") rmSync(ROOT, { recursive: true, force: true });
+      ROOT = mkdtempSync(join(tmpdir(), "durable-upgrade-"));
+      const [a, b] = [revision("rev-a", "1.5.2"), revision("rev-b", "1.5.2")];
+      const s = setup(a, b, { autoUpgrade: true, startOnCurrent: true });
+      await s.durable.status(s.ref);
+      const host = s.hosts[0];
+      if (host === undefined) throw new Error("no host");
+      host.onStatus = (request) => {
+        host.reply(request, { ...status, ...busy });
+        return true;
+      };
+      await s.durable.status(s.ref);
+      await gone(s);
+      expect((await s.durable.status(s.ref)).durableHostPin?.pending).toBe(true);
+      expect(s.hosts.map((started) => started.code.entry)).toEqual([a, a]);
+      expect(s.locator.durable(s.ref.id)?.hostEntry).toBe(a);
+      await s.durable.dispose();
+    }
+  });
+
+  it("B at start: the started host and its pin are recorded in one write, so a daemon crash never pairs the new host with the old pin", () => {
+    ROOT = mkdtempSync(join(tmpdir(), "durable-upgrade-"));
+    const [a, b] = [revision("rev-a", "1.5.2"), revision("rev-b", "1.5.2")];
+    const locator = new SessionRuntimeLocator(ROOT);
+    const record = locator.create("/work", "chat");
+    locator.setHostEntry(record.id, a);
+    const host = { label: "l", socket: "/s", revision: dirname(b), ownerEpoch: 2, pid: 1 };
+    locator.setHost(record.id, host, b);
+    // What a restarted daemon reads: no write sits between the host and its pin.
+    const reread = new SessionRuntimeLocator(ROOT).durable(record.id);
+    expect(reread?.host).toEqual(host);
+    expect(reread?.hostEntry).toBe(b);
+    expect(reread?.hostStore?.durable).toBe("1.5.2");
+    // Without an entry the pin stays.
+    locator.setHost(record.id, undefined);
+    expect(new SessionRuntimeLocator(ROOT).durable(record.id)?.hostEntry).toBe(b);
+  });
+
+  it("B at start: Cancel that reopens a gone host records the decline first and keeps the pin", async () => {
+    ROOT = mkdtempSync(join(tmpdir(), "durable-upgrade-"));
+    const [a, b] = [revision("rev-a", "1.5.2"), revision("rev-b", "1.5.2")];
+    const s = setup(a, b, { autoUpgrade: true, startOnCurrent: true });
+    expect((await s.durable.status(s.ref)).durableHostPin?.pending).toBe(true);
+    await gone(s);
+    expect((await s.durable.upgradeHost(s.ref, "cancel")).durableHostPin?.pending).toBeUndefined();
+    expect(s.hosts.map((host) => host.code.entry)).toEqual([a, a]);
+    expect(s.locator.durable(s.ref.id)?.hostEntry).toBe(a);
+    expect(s.locator.durable(s.ref.id)?.upgradeDeclined).toBe(b);
+    await s.durable.dispose();
   });
 
   it("A: a failed start within one Pi Durable version restores only the pin", async () => {

@@ -167,10 +167,11 @@ export class SessionRuntimeLocator {
   }
 
   /** Record the family host the daemon attached to, or forget it once that host is gone. */
-  setHost(sessionId: string, host: DurableHostAttachment | undefined): void {
+  setHost(sessionId: string, host: DurableHostAttachment | undefined, entry?: string): void {
     const record = this.#chats.get(sessionId);
     if (record === undefined) return;
-    const next: DurableChatRecord = { ...record };
+    // With `entry`: the started host and the code it runs in one write, so a crash never pairs it with another pin.
+    const next: DurableChatRecord = entry === undefined ? { ...record } : pinned(record, entry);
     if (host === undefined) delete next.host;
     else next.host = host;
     this.#chats.set(sessionId, next);
@@ -186,15 +187,7 @@ export class SessionRuntimeLocator {
       || (record.hostEntry === entry && (entry === undefined || record.hostStore !== undefined || storeCode(entry).durable === undefined))
     )
       return;
-    const next: DurableChatRecord = { ...record };
-    delete next.hostStore;
-    if (entry === undefined) delete next.hostEntry;
-    else {
-      next.hostEntry = entry;
-      const store = storeCode(entry);
-      if (store.durable !== undefined) next.hostStore = store;
-    }
-    this.#chats.set(sessionId, next);
+    this.#chats.set(sessionId, pinned(record, entry));
     this.#persist();
   }
 
@@ -221,6 +214,19 @@ export class SessionRuntimeLocator {
     writeFileSync(temporary, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
     renameSync(temporary, this.#path);
   }
+}
+
+/** `record` pinned to `entry` (unpinned when undefined), with the store code it writes. */
+function pinned(record: DurableChatRecord, entry: string | undefined): DurableChatRecord {
+  const next: DurableChatRecord = { ...record };
+  delete next.hostStore;
+  if (entry === undefined) delete next.hostEntry;
+  else {
+    next.hostEntry = entry;
+    const store = storeCode(entry);
+    if (store.durable !== undefined) next.hostStore = store;
+  }
+  return next;
 }
 
 function readLocator(path: string): LocatorFile {
