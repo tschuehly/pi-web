@@ -140,7 +140,14 @@ export interface DurableHostProcess {
 export type DurableHostLauncher = (
   record: DurableChatRecord,
   storeDir: string,
-  options?: { attachOnly?: boolean; endJobs?: boolean; readTranscript?: boolean; fullAccessDigest?: string },
+  options?: {
+    attachOnly?: boolean;
+    endJobs?: boolean;
+    readTranscript?: boolean;
+    fullAccessDigest?: string;
+    /** Asked only as a pinned family's host is about to start (none runs): true starts it on the current code instead. */
+    startOnCurrent?: (code: { entry: string; current: string }) => boolean;
+  },
 ) => DurableHostProcess;
 
 /** Recheck the actual launch entry (a pruned pin can fall back). launchd may expose argv: only a verifier goes there. */
@@ -1992,13 +1999,21 @@ export class DurableChatService {
       this.#notificationGenerations.set(record.id, notifications.generation);
       this.#publishNotifications(notifications.mutations);
     }
+    // Seamless upgrade B before the start: a family no host runs that B would move right after it started starts on the
+    // current code at once (one start, no old host); an upgrade in progress (its rollback, `#recoverUpgrade`) keeps its pin.
+    let movedTo: string | undefined;
+    const startOnCurrent = (code: { entry: string; current: string }) => {
+      if (this.deps.locator.durable(record.id)?.upgrade !== undefined || this.#autoUpgrade(record.id, code) !== "restart") return false;
+      this.deps.logger?.info?.({ sessionId: record.id, from: code.entry, to: code.current }, "upgrade-restart: starting Durable Chat host on current code");
+      movedTo = code.current;
+      return true;
+    };
     const host = attachOnly
       ? this.deps.launch(record, storeDir, { attachOnly })
-      : this.deps.launch(
-          record,
-          storeDir,
-          fullAccessNonce === undefined ? undefined : { fullAccessDigest: createHash("sha256").update(fullAccessNonce).digest("hex") },
-        );
+      : this.deps.launch(record, storeDir, {
+          startOnCurrent,
+          ...(fullAccessNonce === undefined ? {} : { fullAccessDigest: createHash("sha256").update(fullAccessNonce).digest("hex") }),
+        });
     this.#lastActive.set(record.id, this.#now());
     const connection = new DurableHostConnection(
       host,
@@ -2009,7 +2024,7 @@ export class DurableChatService {
       () => this.deps.events.currentSeq(record.id),
       (error) => {
         // Only this host's entry: during Upgrade now the map already holds the handover to the next host.
-        if (this.#connections.get(record.id) === opened) this.#connections.delete(record.id);
+        if (this.#connections.get(record.id) === started) this.#connections.delete(record.id);
         this.deps.logger?.warn({ sessionId: record.id, err: error }, "Durable Chat host exited");
         void this.#unread(record, "closed");
         this.#streaming.delete(record.id);
@@ -2024,14 +2039,8 @@ export class DurableChatService {
     const opened = connection.ready.then(async () => {
       this.#capabilities.set(record.id, connection.capabilities);
       connection.pin = await hostPin(host.code, connection.revision);
-      const refusal = restartRefusal(host.code);
-      connection.upgradeQuiet = refusal !== undefined && hostMoveRefusal(host.code) === undefined;
-      connection.upgradePending =
-        this.deps.autoUpgrade === true
-        && connection.pin !== undefined
-        && !this.#declined(record.id, host.code)
-        && (connection.upgradeQuiet || refusal === undefined)
-        && connection.closeIfRestartSafe;
+      connection.upgradeQuiet = restartRefusal(host.code) !== undefined && hostMoveRefusal(host.code) === undefined;
+      connection.upgradePending = connection.pin !== undefined && this.#autoUpgrade(record.id, host.code) !== undefined && connection.closeIfRestartSafe;
       const loaded = await this.deps.resources?.(record.cwd, connection.contributed).catch((error: unknown) => {
         this.deps.logger?.warn({ sessionId: record.id, err: error }, "Durable Chat resources failed to load");
         return undefined;
@@ -2049,11 +2058,29 @@ export class DurableChatService {
       await this.#sendViewed(record.id, connection);
       return connection;
     });
-    this.#connections.set(record.id, opened);
-    opened.catch(() => {
-      if (this.#connections.get(record.id) === opened) this.#connections.delete(record.id);
+    // The current code did not start (its pin never moved): B is declined, as after its failed restart, and the family
+    // starts once more on its pin.
+    const started = opened.catch((error: unknown) => {
+      if (movedTo === undefined || this.deps.locator.durable(record.id)?.hostEntry === movedTo) throw error;
+      this.deps.logger?.warn({ sessionId: record.id, err: error }, "upgrade-restart: the host did not start on current code; starting it on its pin");
+      this.deps.locator.setUpgradeState(record.id, "upgradeDeclined", movedTo);
+      if (this.#connections.get(record.id) === started) this.#connections.delete(record.id);
+      return this.#connection(record, false, fullAccessNonce);
     });
-    return opened;
+    this.#connections.set(record.id, started);
+    started.catch(() => {
+      if (this.#connections.get(record.id) === started) this.#connections.delete(record.id);
+    });
+    return started;
+  }
+
+  /**
+   * Seamless upgrade B's rule for a pinned family: whether it moves to the current code by itself, `restart` within one
+   * store format, `quiet` across one (only once quiet, with no fallback; see `upgradePendingHosts`).
+   */
+  #autoUpgrade(sessionId: string, code: DurableHostProcess["code"]): "restart" | "quiet" | undefined {
+    if (this.deps.autoUpgrade !== true || this.#declined(sessionId, code) || hostMoveRefusal(code) !== undefined) return undefined;
+    return restartRefusal(code) === undefined ? "restart" : "quiet";
   }
 
   /** A host's spawn_session request (legacy `spawnSession`), answered with the started Chat or the refusal. */

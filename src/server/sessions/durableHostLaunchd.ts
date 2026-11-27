@@ -67,7 +67,7 @@ export function launchdDurableHost(
       ? endJobs(context, record, storeDir)
       : launch?.readTranscript === true
         ? readTranscript(context, record, storeDir)
-        : new LaunchdHost(context, record, storeDir, launch?.attachOnly === true, launch?.fullAccessDigest);
+        : new LaunchdHost(context, record, storeDir, launch?.attachOnly === true, launch?.fullAccessDigest, launch?.startOnCurrent);
 }
 
 /**
@@ -197,6 +197,7 @@ class LaunchdHost extends EventEmitter implements DurableHostProcess {
     private readonly storeDir: string,
     attachOnly: boolean,
     private readonly fullAccessDigest?: string,
+    private readonly startOnCurrent?: (code: { entry: string; current: string }) => boolean,
   ) {
     super();
     this.#label = `${context.labelPrefix}.${record.storeId}`;
@@ -225,8 +226,10 @@ class LaunchdHost extends EventEmitter implements DurableHostProcess {
 
   async #launch(previousEpoch: number | undefined): Promise<void> {
     const { hostsDir } = this.context;
-    // Phase C3: a family stays on the code its host started from until the owner upgrades it.
-    const entry = familyEntry(this.context, this.record);
+    // Phase C3: a family stays on the code its host started from until it is upgraded, here as it starts when the daemon
+    // would upgrade it right after (`startOnCurrent`); the pin moves once the started host proved itself (below).
+    const pinned = familyEntry(this.context, this.record);
+    const entry = pinned !== this.context.entry && this.startOnCurrent?.({ entry: pinned, current: this.context.entry }) === true ? this.context.entry : pinned;
     mkdirSync(hostsDir, { recursive: true, mode: 0o700 });
     chmodSync(hostsDir, 0o700);
     mkdirSync(this.storeDir, { recursive: true, mode: 0o700 });
