@@ -6,7 +6,16 @@ import { isLiveReviewPairing, type LiveReviewPairing } from "./liveReview.js";
 type RecordChange = Partial<
   Pick<
     DurableChatRecord,
-    "modified" | "firstMessage" | "messageCount" | "name" | "nameSource" | "shortNameSource" | "key" | "sampledWorkingMode" | "workingModeVersion"
+    | "modified"
+    | "firstMessage"
+    | "messageCount"
+    | "name"
+    | "nameSource"
+    | "shortNameSource"
+    | "key"
+    | "sampledWorkingMode"
+    | "workingModeVersion"
+    | "lastRestartSafe"
   >
 > & { shortName?: string | undefined; liveReview?: LiveReviewPairing | undefined; reviewing?: string | undefined };
 
@@ -60,6 +69,8 @@ export interface DurableChatRecord {
    * acknowledged; a daemon that restarts meanwhile finishes it (`reattach`).
    */
   upgrade?: { from?: string };
+  /** Whether the last host status allowed an immediate automatic restart. Absent until the host reports. */
+  lastRestartSafe?: boolean;
   /** The current host entry whose automatic upgrade the owner cancelled: no longer pending, until newer code is offered. */
   upgradeDeclined?: string;
 }
@@ -268,6 +279,7 @@ function isDurableChatRecord(value: unknown): value is DurableChatRecord {
     && (value["host"] === undefined || isHostAttachment(value["host"]))
     && (value["hostEntry"] === undefined || typeof value["hostEntry"] === "string")
     && (value["hostStore"] === undefined || isStoreCode(value["hostStore"]))
+    && (value["lastRestartSafe"] === undefined || typeof value["lastRestartSafe"] === "boolean")
     && (value["upgrade"] === undefined || isUpgrade(value["upgrade"]))
     && (value["upgradeDeclined"] === undefined || typeof value["upgradeDeclined"] === "string")
   );

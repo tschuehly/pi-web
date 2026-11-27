@@ -164,19 +164,27 @@ class Fake extends EventEmitter implements DurableHostProcess {
 function setup(
   pin: string,
   current: string,
-  options: { failCurrent?: boolean; failPin?: boolean; failResume?: boolean; autoUpgrade?: boolean; subscribers?: boolean; startOnCurrent?: boolean } = {},
+  options: {
+    failCurrent?: boolean;
+    failPin?: boolean;
+    failResume?: boolean;
+    autoUpgrade?: boolean;
+    subscribers?: boolean;
+    startOnCurrent?: boolean;
+    reopen?: boolean;
+  } = {},
 ) {
   const locator = new SessionRuntimeLocator(ROOT);
-  const record = locator.create("/work", "chat");
-  locator.setHostEntry(record.id, pin);
+  const record = options.reopen === true ? locator.durable("chat") : locator.create("/work", "chat");
+  if (!record) throw new Error("missing Chat");
+  if (options.reopen !== true) locator.setHostEntry(record.id, pin);
   const storesDir = join(ROOT, "stores");
   const hosts: Fake[] = [];
   let now = 0;
   const launch: DurableHostLauncher = (chat: DurableChatRecord, storeDir: string, launched) => {
     const pinned = locator.durable(chat.id)?.hostEntry ?? current;
     // As the launchd launcher, when asked: the daemon may start a pinned family on the current code instead.
-    const entry =
-      options.startOnCurrent === true && pinned !== current && launched?.startOnCurrent?.({ entry: pinned, current }) === true ? current : pinned;
+    const entry = options.startOnCurrent === true && pinned !== current && launched?.startOnCurrent?.({ entry: pinned, current }) === true ? current : pinned;
     mkdirSync(storeDir, { recursive: true });
     // Every host that opens the store leaves its Pi Durable version there (a newer one migrates it).
     writeFileSync(join(storeDir, "opened-by"), entry);
@@ -431,6 +439,26 @@ describe("seamless upgrade orchestration", () => {
     expect(fails.locator.durable(fails.ref.id)?.hostEntry).toBe(pin);
     expect(fails.locator.durable(fails.ref.id)?.upgradeDeclined).toBe(current);
     await fails.durable.dispose();
+  });
+
+  it.each([0, 1])("after a daemon restart, the last reported pending count (%i) determines which host starts", async (pendingMessageCount) => {
+    ROOT = mkdtempSync(join(tmpdir(), "durable-upgrade-"));
+    const [pin, current] = [revision("rev-a", "1.5.2"), revision("rev-b", "1.5.2")];
+    const before = setup(pin, pin);
+    await before.durable.status(before.ref);
+    const host = before.hosts[0];
+    if (!host) throw new Error("no host");
+    host.onStatus = (request) => {
+      host.reply(request, { ...status, pendingMessageCount });
+      return true;
+    };
+    await before.durable.status(before.ref);
+    await gone(before);
+    await before.durable.dispose();
+    const after = setup(pin, current, { reopen: true, autoUpgrade: true, startOnCurrent: true });
+    await after.durable.status(after.ref);
+    expect(after.hosts.map((started) => started.code.entry)).toEqual([pendingMessageCount === 0 ? current : pin]);
+    await after.durable.dispose();
   });
 
   it("B at start: a host last seen with queued input or running children reopens on its pin, as B would wait for quiet", async () => {
