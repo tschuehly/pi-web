@@ -223,6 +223,7 @@ describe.skipIf(process.platform !== "darwin")("Durable hosts as launchd jobs (P
 
     const second = daemon();
     await second.durable.reattach();
+    expect(requests(root, chat.id)).toEqual(["status"]); // Refresh Working Mode after reconnecting.
     await expect(second.durable.status(ref)).resolves.toMatchObject({ sessionId: chat.id, isStreaming: false });
     expect(second.locator.durable(chat.id)?.host).toEqual(host);
     expect(jobPid(label)).toBe(host?.pid);
@@ -232,7 +233,7 @@ describe.skipIf(process.platform !== "darwin")("Durable hosts as launchd jobs (P
     expect(loaded(label)).toBe(false);
     expect(existsSync(join(hostsDir, `${label}.plist`))).toBe(false);
     expect(second.locator.durable(chat.id)?.host).toBeUndefined();
-    expect(requests(root, chat.id)).toEqual(["status", "close:end"]);
+    expect(requests(root, chat.id)).toEqual(["status", "status", "close:end"]);
   }, 60_000);
 
   it("writes no secret-named variable into the job's plist; everything else the daemon has, the host gets", async () => {

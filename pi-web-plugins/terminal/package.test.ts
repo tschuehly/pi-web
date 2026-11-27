@@ -78,7 +78,7 @@ describe("bundled Terminal package", () => {
       .filter((entry) => entry.isFile())
       .map((entry) => relative(packageRoot, join(entry.parentPath, entry.name)).split(sep).join("/"))
       .sort();
-    expect(files).toEqual(["browser/pi-web-plugin.js", "package.json", "server-plugin.js", "terminalService.js"]);
+    expect(files).toEqual(["browser/pi-web-plugin.js", "nodePtySpawnHelper.js", "package.json", "server-plugin.js", "terminalService.js"]);
     const browserSource = await readFile(join(packageRoot, "browser", "pi-web-plugin.js"), "utf8");
     expect(browserSource).not.toMatch(/(?:from\s*["']|import\s*\()[^"']*(?:@jmfederico\/pi-web|src\/)/u);
     expect(browserSource).not.toMatch(/sourceMappingURL/u);
