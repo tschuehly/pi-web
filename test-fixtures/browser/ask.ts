@@ -15,7 +15,8 @@ const ask: PendingAskUser = {
   updatedAt: "2026-11-21T00:00:00Z",
   revision: "r1",
   turnsSinceUpdate: 0,
-  context: "Context prose to copy, with `inline-code-copy` in it.\n\n```sh\necho copied-command\n```\n\nAfter the block.",
+  context:
+    'Context prose to copy, with `inline-code-copy` in it.\n\n```sh\necho copied-command\n```\n\nAfter the block.\n\n```pi-run cwd="/work/repo"\necho run-in-pane\n```',
   questions: [
     {
       id: "q1",
@@ -33,6 +34,19 @@ pane.className = "pane";
 const chips = new WorkbenchQuestionChips();
 chips.asks = [ask];
 chips.draftSessionId = "ask-fixture";
+chips.ownerRunSession = { session: { id: "fixture", cwd: "/work" }, machineId: "local" };
+// A host that records who wrote the context (owner-run), so the agent's context block gets its Review button.
+chips.status = {
+  sessionId: "fixture",
+  isStreaming: false,
+  isCompacting: false,
+  isBashRunning: false,
+  pendingMessageCount: 0,
+  queuedMessages: [],
+  tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  cost: 0,
+  capabilities: ["owner-run"],
+};
 pane.append(chips);
 document.body.append(pane);
 await chips.updateComplete;

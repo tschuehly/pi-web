@@ -1,5 +1,5 @@
 import { defaultKeymap, historyKeymap } from "@codemirror/commands";
-import { Compartment, EditorState } from "@codemirror/state";
+import { ChangeSet, Compartment, EditorState, StateField, type Text } from "@codemirror/state";
 import { EditorView, drawSelection, keymap, placeholder } from "@codemirror/view";
 import { ASK_USER_OTHER_TEXT_MAX_LENGTH } from "../../../shared/apiTypes";
 import { toSafeMarkdownHtml } from "../formatting/markdown";
@@ -7,7 +7,9 @@ import type { MarkdownWorkspaceContext } from "../formatting/workspaceLinks";
 import type { ChatContentRendering } from "../formatting/contentRendering";
 import { foldMediaMarkup, revealFoldedMedia } from "../formatting/foldedMedia";
 import { FormattedText, openChatFileLink } from "./FormattedText";
-import { editHistory, filesHighlighting, livePreview, markdownWithCodeLanguages, resetEditHistory } from "./workbenchFilesEditor";
+import type { OwnerRunTarget } from "./OwnerRunDialog";
+import { ownerRunProposals, sameOwnerRun } from "../../../shared/ownerRun";
+import { editHistory, filesHighlighting, livePreview, markdownWithCodeLanguages, refreshFences, resetEditHistory } from "./workbenchFilesEditor";
 
 /**
  * A multi-line answer of the ask card in the Files pane's Markdown editor (live preview, highlighting, undo).
@@ -18,6 +20,7 @@ import { editHistory, filesHighlighting, livePreview, markdownWithCodeLanguages,
 const ElementBase = (globalThis.HTMLElement ?? Object) as typeof HTMLElement;
 
 const RENDERED_FENCE = /^ {0,3}(?:`{3,}|~{3,})\s*(?:mermaid|diff|worddiff)(?:\s|$)/u;
+const RENDERED_OR_RUN_FENCE = /^ {0,3}(?:`{3,}|~{3,})\s*(?:mermaid|diff|worddiff|pi-run)(?:\s|$)/u;
 
 export class AskMarkdownField extends ElementBase {
   #view: EditorView | undefined;
@@ -37,6 +40,47 @@ export class AskMarkdownField extends ElementBase {
   renderFences = false;
   /** The Chat's content renderers (Mermaid) for those blocks. */
   contentRendering: ChatContentRendering | undefined;
+  #ownerRun: OwnerRunTarget | undefined;
+  #runnableText: string | undefined;
+  /**
+   * The agent's text as this editor held it (`runnableText`) and the edits since, so a drawn block maps back to where the
+   * agent wrote it; none while the editor never held that text (a draft from before).
+   */
+  readonly #agentEdits = StateField.define<{ agent: Text; since: ChangeSet } | undefined>({
+    create: (state) => this.#agentBaseline(state, state.doc),
+    update: (value, tr) => {
+      if (!tr.docChanged && !tr.effects.some((effect) => effect.is(refreshFences))) return value;
+      const baseline = this.#agentBaseline(tr.startState, tr.newDoc);
+      if (baseline !== undefined) return baseline;
+      const text = this.#runnableText;
+      if (value === undefined || text === undefined || !value.agent.eq(tr.startState.toText(text))) return undefined;
+      return tr.docChanged ? { agent: value.agent, since: value.since.compose(tr.changes) } : value;
+    },
+  });
+
+  /**
+   * With `renderFences`, a ```pi-run block also draws as the Chat does (whether it does is read when the field connects),
+   * its Review button only for the block at the same place in `runnableText`. A change redraws the blocks, so a button
+   * never names an older revision of the set.
+   */
+  get ownerRun(): OwnerRunTarget | undefined {
+    return this.#ownerRun;
+  }
+  set ownerRun(target: OwnerRunTarget | undefined) {
+    if (JSON.stringify(target) === JSON.stringify(this.#ownerRun)) return;
+    this.#ownerRun = target;
+    this.#view?.dispatch({ effects: refreshFences.of(null) });
+  }
+
+  /** The agent's own text, or undefined when none may run: a block runs only as and where the agent wrote it, so an edited or copied one shows no button. */
+  get runnableText(): string | undefined {
+    return this.#runnableText;
+  }
+  set runnableText(text: string | undefined) {
+    if (text === this.#runnableText) return;
+    this.#runnableText = text;
+    this.#view?.dispatch({ effects: refreshFences.of(null) });
+  }
 
   get value(): string {
     return this.#view?.state.doc.toString() ?? this.#value;
@@ -49,7 +93,14 @@ export class AskMarkdownField extends ElementBase {
     if (view === undefined || view.state.toText(text).eq(view.state.doc)) return;
     this.#replacing = true;
     try {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+      // Only the part that differs, so the agent's blocks outside it keep their place (`#agentEdits`).
+      const current = view.state.doc.toString();
+      const next = view.state.toText(text).toString();
+      let start = 0;
+      while (start < current.length && start < next.length && current[start] === next[start]) start += 1;
+      let end = 0;
+      while (end < current.length - start && end < next.length - start && current[current.length - 1 - end] === next[next.length - 1 - end]) end += 1;
+      view.dispatch({ changes: { from: start, to: current.length - end, insert: next.slice(start, next.length - end) } });
       // The draft changed underneath (a revision, another question's text): Undo must not bring the old text back.
       resetEditHistory(view);
     } finally {
@@ -122,12 +173,19 @@ export class AskMarkdownField extends ElementBase {
             const context = this.workspaceContext;
             if (context === undefined || !openChatFileLink(this, context, anchor)) window.open(anchor.href, "_blank", "noopener");
           },
-          this.renderFences ? { languages: RENDERED_FENCE, render: (source) => this.#renderFence(source) } : undefined,
+          this.renderFences
+            ? {
+                languages: this.ownerRun === undefined ? RENDERED_FENCE : RENDERED_OR_RUN_FENCE,
+                render: (source, from, state) => this.#renderFence(source, from, state),
+                key: (source, from, state) => JSON.stringify(this.#fenceRun(source, from, state) ?? null),
+              }
+            : undefined,
         ),
         // The textarea's maxlength: an edit that would pass the limit is refused.
         EditorState.transactionFilter.of((tr) => (tr.docChanged && tr.newDoc.length > this.maxLength && tr.newDoc.length > tr.startState.doc.length ? [] : tr)),
         this.placeholderText === "" ? [] : placeholder(this.placeholderText),
         this.#attributes.of(this.#contentAttributes()),
+        this.#agentEdits,
         EditorView.updateListener.of((update) => {
           if (!update.docChanged || this.#replacing) return;
           this.#value = update.state.doc.toString();
@@ -166,14 +224,41 @@ export class AskMarkdownField extends ElementBase {
     view.dispatch({ selection: { anchor: view.state.doc.length } });
   }
 
-  #renderFence(source: string): HTMLElement {
+  #renderFence(source: string, from: number, state: EditorState): HTMLElement {
     const view = new FormattedText();
     view.foldMedia = true;
     view.diffViews = true;
     view.contentRendering = this.contentRendering;
     view.workspaceContext = this.workspaceContext;
+    view.ownerRun = this.#fenceRun(source, from, state);
     view.text = source;
     return view;
+  }
+
+  /**
+   * The run of the pi-run block drawn at `from`: the agent's block it is, followed back through the user's edits to its
+   * place in the agent's text (the runnable blocks before it there), or none. A copy the user added maps back to nothing
+   * there, wherever he put it, and an edited block to other text.
+   */
+  #fenceRun(source: string, from: number, state: EditorState): OwnerRunTarget | undefined {
+    const target = this.#ownerRun;
+    const [proposal] = ownerRunProposals(source);
+    const edits = state.field(this.#agentEdits, false);
+    if (target === undefined || "entryId" in target || proposal === undefined || edits === undefined) return undefined;
+    const to = from + source.length;
+    const back = edits.since.invert(edits.agent);
+    const start = back.mapPos(from, 1);
+    const end = back.mapPos(to, -1);
+    if (edits.since.mapPos(start, 1) !== from || edits.since.mapPos(end, -1) !== to || edits.agent.sliceString(start, end) !== source) return undefined;
+    const block = ownerRunProposals(edits.agent.sliceString(0, start)).length;
+    const agent = ownerRunProposals(edits.agent.toString())[block];
+    return agent !== undefined && sameOwnerRun(agent, proposal) ? { ...target, block } : undefined;
+  }
+
+  /** The agent's text with no edits yet, when `doc` is it. */
+  #agentBaseline(state: EditorState, doc: Text): { agent: Text; since: ChangeSet } | undefined {
+    const text = this.#runnableText;
+    return text !== undefined && doc.eq(state.toText(text)) ? { agent: doc, since: ChangeSet.empty(doc.length) } : undefined;
   }
 
   #foldSummary(event: Event): HTMLDetailsElement | undefined {

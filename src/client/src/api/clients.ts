@@ -27,7 +27,7 @@ import type {
   WriteWorkspaceFileOptions,
 } from "../../../shared/apiTypes";
 import { WORKSPACE_SEARCH_CURSOR } from "../../../shared/workspaceFiles";
-import type { OwnerRunProposal } from "../../../shared/ownerRun";
+import type { OwnerRunAskSource, OwnerRunProposal } from "../../../shared/ownerRun";
 import { parseInstallLatestPreview, type InstallPair } from "../../../shared/installLatest";
 import { resolveAppUrl } from "../appUrl";
 import { request } from "./http";
@@ -393,7 +393,8 @@ export const sessionsApi = {
   submitAsk: (session: SessionRef, askId: string, submission: AskUserSubmission, machineId = "local", operationId?: string) =>
     request(sessionPath(session, "ask/submit", machineId), parseAskUserCloseResponse, {
       method: "POST",
-      body: sessionBody(session, { askId, ...submission, ...(operationId === undefined ? {} : { operationId }) }),
+      // `noPreset`: this panel preselects nothing, so the daemon reads every value as the user's own.
+      body: sessionBody(session, { askId, ...submission, noPreset: true, ...(operationId === undefined ? {} : { operationId }) }),
     }),
   upgradeDurableHost: (session: SessionRef, machineId = "local", mode: "quiet" | "now" | "cancel" = "quiet") =>
     request(sessionPath(session, "durable-host/upgrade", machineId), parseSessionStatus, { method: "POST", body: sessionBody(session, { mode }) }),
@@ -454,8 +455,12 @@ export const sessionsApi = {
     }),
   shell: (session: SessionRef, text: string, machineId = "local") =>
     request(sessionPath(session, "shell", machineId), parseAccepted, { method: "POST", body: sessionBody(session, { text }) }),
-  ownerRun: (session: SessionRef, entryId: string, proposal: OwnerRunProposal, machineId = "local") =>
-    request(sessionPath(session, "owner-runs", machineId), parseOwnerRunStatus, { method: "POST", body: sessionBody(session, { entryId, proposal }) }),
+  /** `source`: the assistant message's entryId, or the field and block of the open question set that holds it. */
+  ownerRun: (session: SessionRef, source: string | OwnerRunAskSource, proposal: OwnerRunProposal, machineId = "local") =>
+    request(sessionPath(session, "owner-runs", machineId), parseOwnerRunStatus, {
+      method: "POST",
+      body: sessionBody(session, { ...(typeof source === "string" ? { entryId: source } : source), proposal }),
+    }),
   runCommand: (session: SessionRef, text: string, machineId = "local") =>
     request(sessionPath(session, "commands/run", machineId), parseCommandResult, { method: "POST", body: sessionBody(session, { text }) }),
   respondToCommand: (session: SessionRef, requestId: string, value: string, machineId = "local") =>

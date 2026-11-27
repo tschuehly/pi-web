@@ -973,6 +973,11 @@ export interface PendingAskUser {
   context?: string;
   /** The user's edit in a partial send supplied the current context (absent when cleared); an agent revision that sets context ends it. */
   contextEdited?: true;
+  /**
+   * The agent's post or revision supplied the current context, as a host that tracks who wrote it marks it; a user's edit
+   * ends it. Only a set with this mark runs its context's pi-run blocks: one an older host kept (no mark) may hold an edit.
+   */
+  contextFromAgent?: true;
   /** The agent asks the user to approve the context: the card adds an Approve button. */
   approval?: true;
   questions: AskUserQuestion[];
@@ -1016,6 +1021,11 @@ export interface AskUserSubmission {
   approved?: boolean;
   /** Images attached to the note (not with `partial`) or to an answered `kind: "text"` question; in this order they become `[PIC_1]`, `[PIC_2]`, …. */
   images?: AskUserSubmissionImage[];
+  /**
+   * Sent by a panel that preselects nothing and prefills no default, so every value is the user's own. Absent (a tab
+   * loaded before that), a value equal to what that panel preset may be untouched: the outcome says so ({@link AskUserOutcome.presetPanel}).
+   */
+  noPreset?: true;
 }
 
 /** What an answer image belongs to: the set's note, or one question (an object, so a question id "note" stays a question). */
@@ -1096,6 +1106,8 @@ export interface AskUserOutcome {
    */
   partial?: true;
   revision?: string;
+  /** Sent by a panel that preset recommended options and defaults (no {@link AskUserSubmission.noPreset}): an answer equal to them may be untouched. */
+  presetPanel?: true;
 }
 
 /**

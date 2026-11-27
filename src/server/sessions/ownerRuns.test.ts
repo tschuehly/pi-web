@@ -3,7 +3,18 @@ import { mkdtemp, readFile, realpath, rm, stat, symlink } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { committedOwnerRun, openOwnerCommandInTerminal, ownerRunConfirmText, ownerRunFolder, ownerRunResultText, ownerRunScript } from "./ownerRuns";
+import type { PendingAskUser } from "../../shared/apiTypes";
+import {
+  committedOwnerRun,
+  discardOwnerCommandFile,
+  openAskOwnerRun,
+  openOwnerCommandInTerminal,
+  writeOwnerCommandFile,
+  ownerRunConfirmText,
+  ownerRunFolder,
+  ownerRunResultText,
+  ownerRunScript,
+} from "./ownerRuns";
 
 const block = (cwd: string, command: string, mode = "") => `Please run:\n\n\`\`\`pi-run${mode} cwd="${cwd}"\n${command}\n\`\`\`\n`;
 const dirs: string[] = [];
@@ -42,6 +53,112 @@ describe("committedOwnerRun", () => {
   });
 });
 
+describe("openAskOwnerRun", () => {
+  const ask = (extra: Partial<PendingAskUser> = {}): PendingAskUser => ({
+    askId: "ask-1",
+    askedAt: "",
+    updatedAt: "",
+    revision: "r1",
+    turnsSinceUpdate: 0,
+    context: block("/x", "pwd"),
+    contextFromAgent: true,
+    questions: [{ id: "q1", question: "Run?", detail: block("/x", "ls", " terminal"), options: [] }],
+    ...extra,
+  });
+  /** The agent's ask_user call (`args`) and its result naming the set, as the host's transcript records them. */
+  const asked = (callId: string, args: Record<string, unknown>, askId = "ask-1") => [
+    { role: "assistant", content: [{ type: "toolCall", id: callId, name: "ask_user", arguments: args }] },
+    { role: "toolResult", toolCallId: callId, toolName: "ask_user", isError: false, content: [], details: { ask: { askId } } },
+  ];
+  const posted = asked("c1", { context: block("/x", "pwd"), questions: [] });
+
+  /** The set's context (no questionId) or question `q1`'s detail, at block 0 unless named, at revision r1. */
+  const at = (extra: { askId?: string; revision?: string; questionId?: string; block?: number } = {}) => ({
+    askId: "ask-1",
+    revision: "r1",
+    block: 0,
+    ...extra,
+  });
+  const q1 = at({ questionId: "q1" });
+
+  it("returns a proposal the agent wrote in the open set's context or a question's detail", () => {
+    expect(openAskOwnerRun([ask()], posted, at(), { mode: "run", cwd: "/x", command: "pwd" }, true)).toEqual({ mode: "run", cwd: "/x", command: "pwd" });
+    expect(openAskOwnerRun([ask()], [], q1, { mode: "terminal", cwd: "/x", command: "ls" }, true)).toEqual({ mode: "terminal", cwd: "/x", command: "ls" });
+  });
+
+  it("refuses another command, another set, and a context the user's edit supplied", () => {
+    expect(() => openAskOwnerRun([ask()], posted, at(), { mode: "run", cwd: "/x", command: "rm -rf ~" }, true)).toThrow("not a pi-run block the agent wrote");
+    expect(() => openAskOwnerRun([ask()], posted, at({ askId: "ask-2" }), { mode: "run", cwd: "/x", command: "pwd" }, true)).toThrow("No open question set");
+    expect(() => openAskOwnerRun([ask()], posted, at({ revision: "r0", questionId: "q1" }), { mode: "terminal", cwd: "/x", command: "ls" }, true)).toThrow(
+      "changed since",
+    );
+    expect(() => openAskOwnerRun([ask({ contextEdited: true })], posted, at(), { mode: "run", cwd: "/x", command: "pwd" }, true)).toThrow("agent wrote");
+  });
+
+  it("runs a context block only when the host's transcript shows the agent wrote it: an older host's unflagged edit or a missing record fails closed", () => {
+    const edited = ask({ context: block("/x", "echo owner-edited", " terminal") });
+    const wanted = { mode: "terminal", cwd: "/x", command: "echo owner-edited" };
+    // An older host saved the partial send's edit as the context without contextEdited.
+    expect(() => openAskOwnerRun([edited], posted, at(), wanted, true)).toThrow("agent wrote");
+    // A set persisted without its posting call in the transcript (no provenance) does not run its context.
+    expect(() => openAskOwnerRun([ask()], [], at(), { mode: "run", cwd: "/x", command: "pwd" }, true)).toThrow("agent wrote");
+    // A revision that only confirms the set (no context) leaves the agent's last context in force; a failed call counts for nothing.
+    const revised = [
+      ...posted,
+      ...asked("c2", { update: "ask-1" }),
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c3", name: "ask_user", arguments: { update: "ask-1", context: block("/x", "echo owner-edited", " terminal") } }],
+      },
+      { role: "toolResult", toolCallId: "c3", toolName: "ask_user", isError: true, content: [] },
+    ];
+    expect(() => openAskOwnerRun([edited], revised, at(), wanted, true)).toThrow("agent wrote");
+    expect(openAskOwnerRun([ask()], revised, at(), { mode: "run", cwd: "/x", command: "pwd" }, true)).toEqual({ mode: "run", cwd: "/x", command: "pwd" });
+    // The agent's own revision to that block makes it runnable; another set's call does not.
+    expect(
+      openAskOwnerRun([edited], [...posted, ...asked("c4", { update: "ask-1", context: block("/x", "echo owner-edited", " terminal") })], at(), wanted, true),
+    ).toEqual(wanted);
+    expect(() =>
+      openAskOwnerRun([edited], [...posted, ...asked("c5", { context: block("/x", "echo owner-edited", " terminal") }, "ask-9")], at(), wanted, true),
+    ).toThrow("agent wrote");
+  });
+
+  it("a set whose context no host marked as the agent's (an older host's state) runs no context block, even with the agent's exact text", () => {
+    // An older host: a partial send changed the context, a second pasted the original back; no contextEdited, no mark.
+    const { contextFromAgent: _mark, ...legacy } = ask();
+    expect(() => openAskOwnerRun([legacy], posted, at(), { mode: "run", cwd: "/x", command: "pwd" }, true)).toThrow("agent wrote");
+    // Its question details still run: only the agent writes those.
+    expect(openAskOwnerRun([legacy], posted, q1, { mode: "terminal", cwd: "/x", command: "ls" }, true)).toEqual({ mode: "terminal", cwd: "/x", command: "ls" });
+  });
+
+  it("a copy of the agent's block the user added to the context runs from neither place: the context must be the agent's text whole", () => {
+    // An older host stored the partial send's edit: the agent's block, then the user's copy of it.
+    const copied = ask({ context: `${block("/x", "pwd")}\n${block("/x", "pwd")}` });
+    const wanted = { mode: "run", cwd: "/x", command: "pwd" };
+    expect(() => openAskOwnerRun([copied], posted, at({ block: 1 }), wanted, true)).toThrow("agent wrote");
+    expect(() => openAskOwnerRun([copied], posted, at(), wanted, true)).toThrow("agent wrote");
+  });
+
+  it("binds the request to the field and block it names: a matching detail never authorizes a context run, nor another block", () => {
+    const command = { mode: "terminal", cwd: "/x", command: "ls" };
+    // The user's unflagged edit copied the detail's command into the context.
+    const edited = ask({ context: block("/x", "ls", " terminal") });
+    expect(() => openAskOwnerRun([edited], posted, at(), command, true)).toThrow("agent wrote");
+    expect(openAskOwnerRun([edited], posted, q1, command, true)).toEqual(command);
+    // Block 1 of q1's detail does not exist; another question does not exist.
+    expect(() => openAskOwnerRun([ask()], [], at({ questionId: "q1", block: 1 }), command, true)).toThrow("not a pi-run block the agent wrote");
+    expect(() => openAskOwnerRun([ask()], [], at({ questionId: "q2" }), command, true)).toThrow("not a pi-run block the agent wrote");
+    const two = ask({ questions: [{ id: "q1", question: "Run?", detail: `${block("/x", "pwd")}\n${block("/x", "ls", " terminal")}`, options: [] }] });
+    expect(() => openAskOwnerRun([two], [], q1, command, true)).toThrow("not a pi-run block the agent wrote");
+    expect(openAskOwnerRun([two], [], at({ questionId: "q1", block: 1 }), command, true)).toEqual(command);
+  });
+
+  it("without a host that records who wrote the context, its blocks never run; question details still do", () => {
+    expect(() => openAskOwnerRun([ask()], posted, at(), { mode: "run", cwd: "/x", command: "pwd" }, false)).toThrow("agent wrote");
+    expect(openAskOwnerRun([ask()], posted, q1, { mode: "terminal", cwd: "/x", command: "ls" }, false)).toEqual({ mode: "terminal", cwd: "/x", command: "ls" });
+  });
+});
+
 describe("ownerRunFolder", () => {
   it("accepts a real directory and refuses a missing folder or a link", async () => {
     const dir = await folder();
@@ -76,10 +193,12 @@ describe("ownerRunScript", () => {
 describe("openOwnerCommandInTerminal", () => {
   it("writes a private single-use script that enters the quoted folder, then opens it", async () => {
     let opened = "";
-    const result = await openOwnerCommandInTerminal({ mode: "terminal", cwd: "/tmp/it's here", command: "sudo true" }, (file) => {
-      opened = file;
+    const file = await writeOwnerCommandFile({ mode: "terminal", cwd: "/tmp/it's here", command: "sudo true" });
+    const result = await openOwnerCommandInTerminal(file, (named) => {
+      opened = named;
       return Promise.resolve();
     });
+    expect(opened).toBe(file);
     const script = await readFile(opened, "utf8");
     dirs.push(join(opened, ".."));
     expect(result).toEqual({ status: "terminal opened" });
@@ -89,14 +208,13 @@ describe("openOwnerCommandInTerminal", () => {
   });
 
   it("leaves no script behind when Terminal does not open", async () => {
-    let written = "";
-    await expect(
-      openOwnerCommandInTerminal({ mode: "terminal", cwd: "/tmp", command: "true" }, (file) => {
-        written = file;
-        return Promise.reject(new Error("no Terminal"));
-      }),
-    ).rejects.toThrow("no Terminal");
-    await expect(stat(written)).rejects.toThrow("ENOENT");
+    const written = await writeOwnerCommandFile({ mode: "terminal", cwd: "/tmp", command: "true" });
+    await expect(openOwnerCommandInTerminal(written, () => Promise.reject(new Error("no Terminal")))).rejects.toThrow("no Terminal");
+    await expect(stat(join(written, ".."))).rejects.toThrow("ENOENT");
+    // One the launch no longer opens (its set closed at the last check) goes as well.
+    const unused = await writeOwnerCommandFile({ mode: "terminal", cwd: "/tmp", command: "true" });
+    await discardOwnerCommandFile(unused);
+    await expect(stat(join(unused, ".."))).rejects.toThrow("ENOENT");
   });
 });
 

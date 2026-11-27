@@ -1,4 +1,4 @@
-import { marked } from "marked";
+import { marked, type Token } from "marked";
 
 /**
  * A command the agent proposes for the owner to run outside the write fence: a closed, top-level fenced code block
@@ -11,13 +11,26 @@ export interface OwnerRunProposal {
   command: string;
 }
 
+/**
+ * A pi-run block the agent wrote in an open question set: the `block`-th runnable block ({@link ownerRunProposals}) of
+ * its context, or of question `questionId`'s detail, at the revision the browser showed.
+ */
+export interface OwnerRunAskSource {
+  askId: string;
+  revision: string;
+  questionId?: string;
+  block: number;
+}
+
 export const OWNER_RUN_MAX_COMMAND_BYTES = 8 * 1024;
 // Markdown unescapes backslashes in an info string, so the folder is quoted literally: no quote or backslash inside.
 const INFO = /^pi-run(?: (terminal))? cwd="([^"\\]*)"$/u;
 // Controls (tab and newline are checked apart), format and default-ignorable characters (bidi marks, zero-width joiners,
-// U+2060…), and line/paragraph separators: anything that makes the shown text differ from what runs.
-const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
-const unsafe = (text: string) => UNSAFE.test(text.replace(/[\t\n]/gu, ""));
+// U+2060…), line/paragraph separators, and lone UTF-16 surrogates (UTF-8 runs them as U+FFFD): anything that makes the
+// shown text differ from what runs.
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+// Surrogates first, on the text as given: removing a tab or newline could pair two lone halves.
+const unsafe = (text: string) => /\p{Cs}/u.test(text) || UNSAFE.test(text.replace(/[\t\n]/gu, ""));
 
 /** Whether a code block's info string asks for a run button at all (valid or not). */
 export function isOwnerRunInfo(info: string | undefined): boolean {
@@ -39,13 +52,19 @@ export function ownerRunProposal(info: string, command: string): OwnerRunProposa
 /** The runnable proposals of a Markdown message: closed top-level pi-run blocks only; quotes, lists and an unclosed fence stay inert. */
 export function ownerRunProposals(markdown: string): OwnerRunProposal[] {
   return marked.lexer(markdown, { gfm: true }).flatMap((token) => {
-    if (token.type !== "code") return [];
-    const lang: unknown = token.lang;
-    // Markdown unescapes the info string; a backslash in the authored line would show and run something else than written.
-    if (typeof lang !== "string" || !isOwnerRunInfo(lang) || !closedFence(token.raw) || (token.raw.split("\n", 1)[0] ?? "").includes("\\")) return [];
-    const proposal = ownerRunProposal(lang, typeof token.text === "string" ? token.text : "");
-    return "error" in proposal ? [] : [proposal];
+    const proposal = runnableOwnerRun(token);
+    return proposal === undefined ? [] : [proposal];
   });
+}
+
+/** The proposal of one top-level token of {@link ownerRunProposals}' parse, or undefined when it is not a runnable block. */
+export function runnableOwnerRun(token: Token): OwnerRunProposal | undefined {
+  if (token.type !== "code") return undefined;
+  const lang: unknown = token.lang;
+  // Markdown unescapes the info string; a backslash in the authored line would show and run something else than written.
+  if (typeof lang !== "string" || !isOwnerRunInfo(lang) || !closedFence(token.raw) || (token.raw.split("\n", 1)[0] ?? "").includes("\\")) return undefined;
+  const proposal = ownerRunProposal(lang, typeof token.text === "string" ? token.text : "");
+  return "error" in proposal ? undefined : proposal;
 }
 
 /** A proposal named in a request body or a button's data, checked as the block itself would be. */

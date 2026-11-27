@@ -76,6 +76,7 @@ describe("PendingAskStore validation", () => {
       revision: "r1",
       turnsSinceUpdate: 0,
       context,
+      contextFromAgent: true,
       questions: [
         {
           id: "q1",
@@ -194,7 +195,7 @@ describe("PendingAskStore submit", () => {
       questions: [question("q1"), question("q2"), question("q3")],
     });
 
-    const result = store.submit(sessionId, ask.askId, { revision: ask.revision, answers: [{ id: "q2", values: ["no"] }] });
+    const result = store.submit(sessionId, ask.askId, { revision: ask.revision, answers: [{ id: "q2", values: ["no"] }], noPreset: true });
 
     expect(result).toEqual({
       status: "closed",
@@ -466,8 +467,11 @@ describe("PendingAskStore partial submit", () => {
     const ask = store.open({ sessionId, context, questions: [question("q1"), question("q2"), question("q3")] });
     const recorded: unknown[] = [];
 
-    const result = store.submit(sessionId, ask.askId, { revision: ask.revision, answers: [{ id: "q2", values: ["no"] }], partial: true }, (outcome) =>
-      recorded.push(outcome),
+    const result = store.submit(
+      sessionId,
+      ask.askId,
+      { revision: ask.revision, answers: [{ id: "q2", values: ["no"] }], partial: true, noPreset: true },
+      (outcome) => recorded.push(outcome),
     );
 
     expect(result).toEqual({
@@ -636,12 +640,17 @@ describe("PendingAskStore edited context", () => {
   it("tracks who supplied the context: an agent revision back to the user's text is the agent's, not the user's edit", () => {
     const store = testStore();
     const ask = openTwoQuestions(store);
+    // Positive provenance: only the agent's post or revision marks the context as its own.
+    expect(ask.contextFromAgent).toBe(true);
     const first = store.submit(sessionId, ask.askId, { revision: ask.revision, answers: [{ id: "q1", values: ["yes"] }], partial: true, context: "Mine" });
     expect(store.pendingAsks(sessionId)[0]?.contextEdited).toBe(true);
+    expect(store.pendingAsks(sessionId)[0]).not.toHaveProperty("contextFromAgent");
     expect(store.update({ sessionId, askId: ask.askId })?.contextEdited).toBe(true);
+    expect(store.update({ sessionId, askId: ask.askId })).not.toHaveProperty("contextFromAgent");
     store.update({ sessionId, askId: ask.askId, context: "Agent's revision" });
     const back = store.update({ sessionId, askId: ask.askId, context: "Mine" });
     expect(back).not.toHaveProperty("contextEdited");
+    expect(back?.contextFromAgent).toBe(true);
     const rest = store.submit(sessionId, ask.askId, { revision: back?.revision ?? "", answers: [{ id: "q2", values: ["no"] }] });
     if (first.status !== "closed" || rest.status !== "closed") throw new Error("expected closed");
     const whole = withEarlierAnswers(rest.outcome, [first.outcome], ["q1", "q2"], back?.contextEdited === true);
@@ -858,7 +867,7 @@ describe("ask outcome rendering", () => {
     );
   });
 
-  it("tells the model when the user left the recommended options as they were", () => {
+  it("reports a pick of the recommended options as a plain answer: nothing was preselected", () => {
     const store = testStore();
     const recommended = {
       options: [
@@ -869,21 +878,54 @@ describe("ask outcome rendering", () => {
       multiple: true,
     };
     const ask = store.open({ sessionId, context, questions: [question("q1", recommended), question("q2", recommended)] });
-    const result = store.submit(sessionId, ask.askId, {
-      revision: ask.revision,
-      answers: [
-        { id: "q1", values: ["a", "b"] },
-        { id: "q2", values: ["a"] },
-      ],
-    });
+    const answers = [
+      { id: "q1", values: ["a", "b"] },
+      { id: "q2", values: ["a"] },
+    ];
+    const result = store.submit(sessionId, ask.askId, { revision: ask.revision, answers, noPreset: true });
     if (result.status !== "closed") throw new Error("expected the ask to close");
 
     const text = renderAskUserAnswersText(result.outcome);
-    expect(text).toContain("  Answered: selected a; selected b (recommended, unchanged)\n");
+    expect(text).toContain("  Answered: selected a; selected b\n");
     expect(text).toContain("  Answered: selected a\n");
+    expect(text).not.toContain("preset");
   });
 
-  it("records typed answers as values, marks a default left unchanged, and rejects values that do not fit", () => {
+  it("says when a tab loaded before never-preselect sent what it preset: the pick may be untouched, not the user's choice", () => {
+    const store = testStore();
+    const single = {
+      options: [
+        { value: "y", label: "Yes", recommended: true },
+        { value: "n", label: "No" },
+      ],
+    };
+    const typed = (id: string, extra: Partial<AskUserQuestion>) => question(id, { options: [], ...extra });
+    const ask = store.open({
+      sessionId,
+      context,
+      questions: [question("q1", single), question("q2", single), typed("on", { kind: "boolean" }), typed("n", { kind: "number", default: 7 })],
+    });
+    // No `noPreset`: the older panel preselected y, started the switch off and the number on 7.
+    const result = store.submit(sessionId, ask.askId, {
+      revision: ask.revision,
+      answers: [
+        { id: "q1", values: ["y"] },
+        { id: "q2", values: ["n"] },
+        { id: "on", values: [], value: false },
+        { id: "n", values: [], value: 7 },
+      ],
+    });
+    if (result.status !== "closed") throw new Error("expected the ask to close");
+    expect(result.outcome.presetPanel).toBe(true);
+    const text = renderAskUserAnswersText(result.outcome);
+    const note = " (what an older panel preset, sent unchanged: maybe not the user's choice)";
+    expect(text).toContain(`- ask.q1: Question q1?\n  Answered: selected y${note}\n`);
+    expect(text).toContain("- ask.q2: Question q2?\n  Answered: selected n\n");
+    expect(text).toContain(`- ask.on: Question on?\n  Answered: no${note}\n`);
+    expect(text).toContain(`  Answered: 7${note}\n`);
+  });
+
+  it("records typed answers as values, reports an answer equal to the default as plain, and rejects values that do not fit", () => {
     const store = testStore();
     const typed = (id: string, kind: NonNullable<AskUserQuestion["kind"]>, extra: Partial<AskUserQuestion> = {}) =>
       question(id, { options: [], kind, ...extra });
@@ -900,7 +942,7 @@ describe("ask outcome rendering", () => {
       ],
     });
     const send = (answers: { id: string; values: string[]; value?: boolean | number | string }[]) => () =>
-      store.submit(sessionId, ask.askId, { revision: ask.revision, answers });
+      store.submit(sessionId, ask.askId, { revision: ask.revision, answers, noPreset: true });
     expect(send([{ id: "n", values: [], value: 11 }])).toThrow("Answer to question n must be at most 10");
     expect(send([{ id: "n", values: [], value: 2.5 }])).toThrow("Answer to question n must be a whole number");
     expect(send([{ id: "n", values: [], value: "7" }])).toThrow("Answer to question n must be a number");
@@ -926,11 +968,11 @@ describe("ask outcome rendering", () => {
       [false, undefined],
     ]);
     const text = renderAskUserAnswersText(result.outcome);
-    expect(text).toContain("- ask.on: Question on?\n  Answered: no (default, unchanged)\n");
+    expect(text).toContain("- ask.on: Question on?\n  Answered: no\n");
     expect(text).toContain("- ask.off: Question off?\n  Answered: no\n");
-    expect(text).toContain("  Answered: 7 (default, unchanged)\n");
+    expect(text).toContain("  Answered: 7\n");
     expect(text).toContain('  Answered: "  hi "\n');
-    expect(text).toContain("  Answered: 2026-12-01 (default, unchanged)\n");
+    expect(text).toContain("  Answered: 2026-12-01\n");
   });
 
   it("answers a boolean question with the agent's labels, quoted, or plain yes and no", () => {
@@ -952,12 +994,13 @@ describe("ask outcome rendering", () => {
         { id: "hold", values: [], value: false },
         { id: "plain", values: [], value: true },
       ],
+      noPreset: true,
     });
     if (result.status !== "closed") throw new Error("expected the ask to close");
     const text = renderAskUserAnswersText(result.outcome);
-    expect(text).toContain('- ask.ship: Question ship?\n  Answered: "Ship it" (default, unchanged)\n');
-    expect(text).toContain('- ask.hold: Question hold?\n  Answered: "Hold" (default, unchanged)\n');
-    expect(text).toContain("- ask.plain: Question plain?\n  Answered: yes (default, unchanged)\n");
+    expect(text).toContain('- ask.ship: Question ship?\n  Answered: "Ship it"\n');
+    expect(text).toContain('- ask.hold: Question hold?\n  Answered: "Hold"\n');
+    expect(text).toContain("- ask.plain: Question plain?\n  Answered: yes\n");
   });
 
   it("takes a yes/no answered in words as its Custom answer, checked like a choice's, and the switch when the words are blank", () => {
@@ -991,7 +1034,7 @@ describe("ask outcome rendering", () => {
     expect(text).toContain("- ask.blank: Question blank?\n  Answered: yes\n");
   });
 
-  it("keeps typed text verbatim, so a padded Markdown default opens, passes its minimum and reads as unchanged; blank is no answer and no default", () => {
+  it("keeps typed text verbatim, so a padded Markdown default opens, passes its minimum and reads as typed; blank is no answer and no default", () => {
     const store = testStore();
     const ask = store.open({
       sessionId,
@@ -1007,10 +1050,10 @@ describe("ask outcome rendering", () => {
       context,
       questions: [question("code", { options: [], kind: "text", multiline: true, minLength: 6, default: "  code" })],
     });
-    const result = store.submit(sessionId, again.askId, { revision: again.revision, answers: [{ id: "code", values: [], value: "  code" }] });
+    const result = store.submit(sessionId, again.askId, { revision: again.revision, answers: [{ id: "code", values: [], value: "  code" }], noPreset: true });
     if (result.status !== "closed") throw new Error("expected closed");
     expect(result.outcome.questions[0]?.value).toBe("  code");
-    expect(renderAskUserAnswersText(result.outcome)).toContain('  Answered: "  code" (default, unchanged)\n');
+    expect(renderAskUserAnswersText(result.outcome)).toContain('  Answered: "  code"\n');
     expect(() => store.open({ sessionId, context, questions: [question("t", { options: [], kind: "text", default: "  " })] })).toThrow(
       "default of question t must not be blank",
     );

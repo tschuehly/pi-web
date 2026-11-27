@@ -1,6 +1,7 @@
 import { execFile, fork } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -88,13 +89,17 @@ import {
   storeCodeRefusal,
   type StoreSchema,
 } from "./sessionRuntimeLocator.js";
-import type { SessionRouteRef } from "./sessionService.js";
+import type { OwnerRunSource, SessionRouteRef } from "./sessionService.js";
 import { LiveReviewCollector, type LiveReviewPairing, PAIR_USAGE, parsePairCommand } from "./liveReview.js";
 import type { NativeConfirm } from "../nativeConfirm.js";
 import {
   committedOwnerRun,
+  discardOwnerCommandFile,
   openOwnerCommandInTerminal,
+  writeOwnerCommandFile,
   OwnerRunNotConfirmedError,
+  OwnerRunNotStartedError,
+  openAskOwnerRun,
   ownerRunConfirmText,
   ownerRunFolder,
   ownerRunResultText,
@@ -469,10 +474,14 @@ export class DurableChatService {
   /** History reads of Chats with no host (`#readCold`), by Chat ID, chained one after another. */
   readonly #coldReads = new Map<string, Promise<unknown[] | undefined>>();
   #coldQueue: Promise<void> = Promise.resolve();
-  /** Owner-run proposals already started, by Chat, entry and proposal: each runs once. */
-  // shortcut: in memory, so after a daemon restart a proposal can run again (after a second confirmation); persist it if that matters.
+  /**
+   * Owner-run proposals being confirmed or started, by Chat, entry and proposal: each runs once. A started one is also
+   * claimed on disk (`#claimOwnerRun`), so it stays run across a daemon restart.
+   */
   readonly #ownerRuns = new Set<string>();
   readonly #ownerRunCancels = new Map<string, Set<AbortController>>();
+  /** Per Chat, the tail of its ask closes, history navigation and owner-run launches (`#serializeAsk`). */
+  readonly #askChanges = new Map<string, Promise<void>>();
 
   constructor(
     private readonly deps: {
@@ -940,14 +949,25 @@ export class DurableChatService {
   }
 
   /**
-   * The owner confirmed a pi-run block of the assistant message `entryId`: it runs once, outside the write fence, in its
+   * The owner confirmed a pi-run block of the assistant message `source` (its entryId) or of the agent's text in an open
+   * question set: it runs once, outside the write fence, in its
    * folder. The block is read from the transcript, never from the browser. A run is the Chat host's background job (its
    * own process group, log, 12-hour limit, cancel), whose completion reaches the agent as any job's does (an idle Chat
    * wakes); Terminal's opening reaches it as a follow-up, without slash or skill expansion.
    */
-  async ownerRun(ref: SessionRouteRef, entryId: string, proposal: unknown): Promise<{ status: "started" | "terminal opened" }> {
+  async ownerRun(ref: SessionRouteRef, source: OwnerRunSource, proposal: unknown): Promise<{ status: "started" | "terminal opened" }> {
     const connection = await this.#for(ref);
-    const run = committedOwnerRun(hostTranscript((await connection.request("transcript")).result).messages, entryId, proposal);
+    // Read from one host snapshot: the transcript and the open sets of the same moment.
+    const read = async () => {
+      const { messages, status } = hostTranscript((await connection.request("transcript")).result);
+      return typeof source === "string"
+        ? committedOwnerRun(messages, source, proposal)
+        : // A host with run buttons records who supplied a set's context (`contextEdited`); without it, no context block runs.
+          openAskOwnerRun(status.pendingAsks ?? [], messages, source, proposal, connection.capabilities.includes("owner-run"));
+    };
+    const run = await read();
+    // A set's block is claimed by its field and place, not its revision: identical blocks are apart, a confirmation keeps the claim.
+    const entryId = typeof source === "string" ? source : `ask:${JSON.stringify([source.askId, source.questionId ?? null, source.block])}`;
     if (run.mode === "run") this.#require(connection, "owner-run");
     const confirmationText = ownerRunConfirmText(run);
     await ownerRunFolder(run.cwd);
@@ -955,6 +975,11 @@ export class DurableChatService {
     const key = JSON.stringify([ref.id, entryId, run.mode, run.cwd, run.command]);
     if (this.#ownerRuns.has(key)) throw new Error("This command already ran");
     this.#ownerRuns.add(key);
+    const claim = join(this.deps.storesDir, "owner-runs", createHash("sha256").update(key).digest("hex"));
+    if (existsSync(claim)) {
+      this.#ownerRuns.delete(key);
+      throw new Error("This command already ran");
+    }
     const { confirm } = this.deps;
     const allowed = confirm === undefined ? undefined : await confirm(confirmationText).catch(() => false);
     if (allowed !== true) {
@@ -963,54 +988,96 @@ export class DurableChatService {
         ? new OwnerRunNotConfirmedError(501, "Run buttons need a macOS confirmation dialog, which this platform lacks")
         : new OwnerRunNotConfirmedError(403, "not confirmed: the macOS dialog was not answered with Allow");
     }
-    if (run.mode === "run") {
-      // Named by the proposal, so the host launches it once even when this request is retried or the daemon restarted.
-      const operationId = `owner-run:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
-      try {
-        await connection.request("ownerRun", { operationId, command: ownerRunScript(run), cwd: run.cwd });
-      } catch (error) {
-        this.#ownerRuns.delete(key);
-        throw error;
-      }
-      return { status: "started" };
-    }
-    // Stopping the Chat drops the Terminal notice, so a late one never reopens an ended Chat (its jobs end with the host).
-    const cancel = new AbortController();
-    const running = this.#ownerRunCancels.get(ref.id) ?? new Set<AbortController>();
-    this.#ownerRunCancels.set(ref.id, running.add(cancel));
-    // Each run its own result: a run allowed again after a daemon restart is a new input, not a replay of the first.
-    const operationId = `owner-run:${randomUUID()}`;
-    const deliver = async (result: OwnerRunResult) => {
-      running.delete(cancel);
-      if (cancel.signal.aborted) return;
-      const host = await this.#for(ref);
-      // Through the host's redactor, as `!` output is; output it cannot redact is withheld.
-      const redacted = await host.request("redact", { text: ownerRunResultText(run, result) }).then(
-        ({ result: text }) => (typeof text === "string" ? text : undefined),
-        () => undefined,
-      );
-      const text =
-        redacted
-        ?? ownerRunResultText(run, {
-          status: result.status,
-          ...(result.exitCode === undefined ? {} : { exitCode: result.exitCode }),
-          error: "output withheld: the host could not redact it",
-        });
-      // shortcut: a result the host refuses is only logged (the command does not run again); keep it for a retry if that happens.
-      // `machine`: not the owner's message, so it leaves an open attention request open (an older host ignores it and clears it).
-      await host.request("prompt", { operationId, text, mode: "followUp", machine: true });
-    };
-    const failed = (error: unknown) => {
-      this.deps.logger?.warn({ sessionId: ref.id, err: error }, "Owner run result was not delivered");
-    };
     try {
-      void deliver(await openOwnerCommandInTerminal(run)).catch(failed);
+      // Claimed on disk before the launch, in both modes and apart from any branch: a restart never runs it again.
+      await mkdir(dirname(claim), { recursive: true, mode: 0o700 });
+      await writeFile(claim, `${key}\n`, { flag: "wx", mode: 0o600 }).catch((error: unknown) => {
+        throw isRecord(error) && error["code"] === "EEXIST" ? new Error("This command already ran") : error;
+      });
     } catch (error) {
-      running.delete(cancel);
       this.#ownerRuns.delete(key);
       throw error;
     }
-    return { status: "terminal opened" };
+    // Only a failure that proves nothing started frees the claim; an unknown outcome (a lost reply) keeps it run.
+    const unclaim = async () => {
+      this.#ownerRuns.delete(key);
+      await rm(claim, { force: true });
+    };
+    // Admitted in order with this Chat's ask closes and navigation: none of the owner's lands between the last check and the launch.
+    return this.#serializeAsk(ref.id, async () => {
+      // Terminal's script is written before the last check, so nothing awaits between that check and opening it.
+      const script =
+        run.mode === "terminal"
+          ? await writeOwnerCommandFile(run).catch(async (error: unknown) => {
+              await unclaim();
+              throw error;
+            })
+          : undefined;
+      // A set withdrawn, revised or closed since it was shown (the dialog, the claim) fails closed: Allow was for the set as shown.
+      // shortcut: an agent's revision on the host can still land in the one host round trip between this read and the launch; closing that needs the host to check the revision as it admits ownerRun.
+      if (typeof source !== "string")
+        await read().catch(async (error: unknown) => {
+          if (script !== undefined) await discardOwnerCommandFile(script);
+          await unclaim();
+          throw error;
+        });
+      if (script === undefined) {
+        // Named by the proposal, so the host launches it once even when this request is retried or the daemon restarted.
+        const operationId = `owner-run:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+        await connection.request("ownerRun", { operationId, command: ownerRunScript(run), cwd: run.cwd });
+        return { status: "started" as const };
+      }
+      // Stopping the Chat drops the Terminal notice, so a late one never reopens an ended Chat (its jobs end with the host).
+      const cancel = new AbortController();
+      const running = this.#ownerRunCancels.get(ref.id) ?? new Set<AbortController>();
+      this.#ownerRunCancels.set(ref.id, running.add(cancel));
+      // Each run its own result: a run allowed again after a daemon restart is a new input, not a replay of the first.
+      const operationId = `owner-run:${randomUUID()}`;
+      const deliver = async (result: OwnerRunResult) => {
+        running.delete(cancel);
+        if (cancel.signal.aborted) return;
+        const host = await this.#for(ref);
+        // Through the host's redactor, as `!` output is; output it cannot redact is withheld.
+        const redacted = await host.request("redact", { text: ownerRunResultText(run, result) }).then(
+          ({ result: text }) => (typeof text === "string" ? text : undefined),
+          () => undefined,
+        );
+        const text =
+          redacted
+          ?? ownerRunResultText(run, {
+            status: result.status,
+            ...(result.exitCode === undefined ? {} : { exitCode: result.exitCode }),
+            error: "output withheld: the host could not redact it",
+          });
+        // shortcut: a result the host refuses is only logged (the command does not run again); keep it for a retry if that happens.
+        // `machine`: not the owner's message, so it leaves an open attention request open (an older host ignores it and clears it).
+        await host.request("prompt", { operationId, text, mode: "followUp", machine: true });
+      };
+      const failed = (error: unknown) => {
+        this.deps.logger?.warn({ sessionId: ref.id, err: error }, "Owner run result was not delivered");
+      };
+      try {
+        void deliver(await openOwnerCommandInTerminal(script)).catch(failed);
+      } catch (error) {
+        running.delete(cancel);
+        if (error instanceof OwnerRunNotStartedError) await unclaim();
+        throw error;
+      }
+      return { status: "terminal opened" as const };
+    });
+  }
+
+  /** Run `change` after this Chat's earlier ask closes, navigation and owner-run launches, so a launch's last check and its launch never straddle a close or a move. */
+  #serializeAsk<T>(sessionId: string, change: () => Promise<T>): Promise<T> {
+    const run = (this.#askChanges.get(sessionId) ?? Promise.resolve()).then(change);
+    this.#askChanges.set(
+      sessionId,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
   }
 
   async availableThinkingLevels(ref: SessionRouteRef): Promise<ClientThinkingLevel[]> {
@@ -1203,11 +1270,14 @@ export class DurableChatService {
     const connection = await this.#for(ref);
     this.#require(connection, "tree");
     if (request.summary.mode !== "none") this.#require(connection, "tree.summary");
-    const { result } = await connection.request("navigate", {
-      targetId: request.targetId,
-      expectedLeafId: request.expectedLeafId,
-      ...(request.retainCheckpoint === true ? { retainCheckpoint: true } : {}),
-    });
+    // In order with this Chat's owner-run launches: a move off a set's branch never lands between a launch's last check and its launch.
+    const { result } = await this.#serializeAsk(ref.id, () =>
+      connection.request("navigate", {
+        targetId: request.targetId,
+        expectedLeafId: request.expectedLeafId,
+        ...(request.retainCheckpoint === true ? { retainCheckpoint: true } : {}),
+      }),
+    );
     const editorText = isRecord(result) && typeof result["editorText"] === "string" ? stripInlineImageReferenceMapping(result["editorText"]) : undefined;
     return { cancelled: false, ...(editorText === undefined ? {} : { editorText }) };
   }
@@ -1455,22 +1525,26 @@ export class DurableChatService {
         true,
       )
     ).map((entry) => entry.image);
-    const asks = (await this.status(ref)).pendingAsks ?? [];
-    const store = new PendingAskStore();
-    store.restore(ref.id, asks);
-    const closed = close(store, ref.id);
-    // A set the host no longer has open may be this operation's own earlier close: the host answers that retry.
-    const outcome = closed.status === "closed" ? closed.outcome : undefined;
-    // The store's sets after this close, as a legacy Chat reminds: a partial send leaves its set open with the rest.
-    const content = outcome === undefined ? "" : renderAskUserFollowUp(outcome, store.pendingAsks(ref.id));
-    const { result } = await connection.request("closeAsk", {
-      askId,
-      operationId: operationId ?? randomUUID(),
-      content,
-      ...(outcome === undefined || images.length === 0 ? {} : { images }),
-      outcome: outcome ?? { askId, reason: "stale" },
-      ...(revision === undefined ? {} : { revision }),
-      ...(outcome === undefined ? { revision: "stale" } : {}),
+    // In order with this Chat's owner-run launches, which check the set just before they launch.
+    const { asks, result } = await this.#serializeAsk(ref.id, async () => {
+      const asks = (await this.status(ref)).pendingAsks ?? [];
+      const store = new PendingAskStore();
+      store.restore(ref.id, asks);
+      const closed = close(store, ref.id);
+      // A set the host no longer has open may be this operation's own earlier close: the host answers that retry.
+      const outcome = closed.status === "closed" ? closed.outcome : undefined;
+      // The store's sets after this close, as a legacy Chat reminds: a partial send leaves its set open with the rest.
+      const content = outcome === undefined ? "" : renderAskUserFollowUp(outcome, store.pendingAsks(ref.id));
+      const { result } = await connection.request("closeAsk", {
+        askId,
+        operationId: operationId ?? randomUUID(),
+        content,
+        ...(outcome === undefined || images.length === 0 ? {} : { images }),
+        outcome: outcome ?? { askId, reason: "stale" },
+        ...(revision === undefined ? {} : { revision }),
+        ...(outcome === undefined ? { revision: "stale" } : {}),
+      });
+      return { asks, result };
     });
     const sessionStatus = await this.status(ref);
     // The host's earlier partial-send records of the set (`earlier`, oldest first) make the browser's record whole.

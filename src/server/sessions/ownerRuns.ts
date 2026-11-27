@@ -1,12 +1,14 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ownerRunFromJson, ownerRunProposals, sameOwnerRun, type OwnerRunProposal } from "../../shared/ownerRun.js";
+import { dirname, join } from "node:path";
+import type { PendingAskUser } from "../../shared/apiTypes.js";
+import { ownerRunFromJson, ownerRunProposals, sameOwnerRun, type OwnerRunAskSource, type OwnerRunProposal } from "../../shared/ownerRun.js";
 
 /**
  * The owner's run button: a pi-run block of a committed assistant message runs outside the write fence as the owner,
- * once, after the owner confirmed it in PI WEB. The browser only names the block; what runs is the transcript's text.
+ * once, after the owner confirmed it in PI WEB. The browser only names the block; what runs is the transcript's text, or
+ * the agent's text of an open question set.
  */
 
 export interface OwnerRunResult {
@@ -37,6 +39,67 @@ export function committedOwnerRun(messages: readonly unknown[], entryId: string,
   return found;
 }
 
+/**
+ * The proposal the browser names, as the agent wrote it at the field and block it names in the open question set
+ * `askId`: a question's detail (only the agent writes those), or the context. The context runs only with proof it is the
+ * agent's text whole: a host that tracks who supplied it (`contextProvenance`, the hosts with run buttons) marks it as
+ * the agent's (`contextFromAgent`) and not as the user's edit, and it equals the context of the agent's last ask_user call
+ * for the set in the transcript. A partial send can replace it with the user's edit, which an older host stores without
+ * `contextEdited`, even with the agent's text pasted back: a set without the mark waits for the agent to post its context again.
+ */
+export function openAskOwnerRun(
+  asks: readonly PendingAskUser[],
+  messages: readonly unknown[],
+  { askId, revision, questionId, block }: OwnerRunAskSource,
+  requested: unknown,
+  contextProvenance: boolean,
+): OwnerRunProposal {
+  const wanted = requestedProposal(requested);
+  const ask = asks.find((candidate) => candidate.askId === askId);
+  if (ask === undefined) throw new Error("No open question set with that id in this Chat");
+  // The owner reviews the set as shown: a revision since (or during the dialog) may have changed what the block means.
+  if (ask.revision !== revision) throw new Error("The question set changed since it was shown; review the command again");
+  let text: string | undefined;
+  if (questionId !== undefined) text = ask.questions.find((question) => question.id === questionId)?.detail;
+  else if (
+    contextProvenance
+    && ask.contextFromAgent === true
+    && ask.contextEdited !== true
+    && ask.context !== undefined
+    && ask.context === agentAskContext(messages, askId)
+  )
+    text = ask.context;
+  else throw new Error("The context's pi-run blocks run only while it is the text the agent wrote, on a host that records who wrote it");
+  const found = text === undefined ? undefined : ownerRunProposals(text)[block];
+  if (found === undefined || !sameOwnerRun(found, wanted)) throw new Error("That command is not a pi-run block the agent wrote in this question set");
+  return found;
+}
+
+/** The context the agent last gave set `askId` in a successful ask_user call (post or revision), from the transcript. */
+function agentAskContext(messages: readonly unknown[], askId: string): string | undefined {
+  const calls = new Map<string, Record<string, unknown>>();
+  let latest: string | undefined;
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    if (message["role"] === "assistant" && Array.isArray(message["content"])) {
+      for (const part of message["content"])
+        if (isRecord(part) && part["type"] === "toolCall" && part["name"] === "ask_user" && typeof part["id"] === "string" && isRecord(part["arguments"]))
+          calls.set(part["id"], part["arguments"]);
+    } else if (
+      message["role"] === "toolResult"
+      && message["toolName"] === "ask_user"
+      && message["isError"] !== true
+      && typeof message["toolCallId"] === "string"
+    ) {
+      const args = calls.get(message["toolCallId"]);
+      const details = message["details"];
+      const named = isRecord(details) && isRecord(details["ask"]) ? details["ask"]["askId"] : args?.["update"];
+      if (named === askId && typeof args?.["context"] === "string") latest = args["context"];
+    }
+  }
+  return latest;
+}
+
 /** A run the owner did not allow at this Mac (403), or this platform has no native dialog to ask with (501). */
 export class OwnerRunNotConfirmedError extends Error {
   constructor(
@@ -44,6 +107,13 @@ export class OwnerRunNotConfirmedError extends Error {
     message: string,
   ) {
     super(message);
+  }
+}
+
+/** A launch that failed before anything could start (no Terminal opened): the only failure that frees its run-once claim. */
+export class OwnerRunNotStartedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
   }
 }
 
@@ -79,15 +149,36 @@ export function ownerRunScript(proposal: OwnerRunProposal): string {
   return `cd -P -- ${dir} && [ "$PWD" = ${dir} ] || { echo "pi-run: the folder changed after it was checked" >&2; exit 125; }\n${proposal.command}\n`;
 }
 
-/** A private single-use .command file opened in Terminal.app; it deletes itself first. Output and exit are not observed. */
-export async function openOwnerCommandInTerminal(proposal: OwnerRunProposal, open: (file: string) => Promise<void> = openInTerminal): Promise<OwnerRunResult> {
-  const dir = await mkdtemp(join(tmpdir(), "pi-web-owner-run-"));
+/**
+ * A private single-use .command file for Terminal.app that deletes itself first, written before the launch's last check
+ * so that Terminal opens right after it ({@link openOwnerCommandInTerminal}). Fails with {@link OwnerRunNotStartedError}.
+ */
+export async function writeOwnerCommandFile(proposal: OwnerRunProposal): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "pi-web-owner-run-")).catch((error: unknown) => {
+    throw new OwnerRunNotStartedError(error);
+  });
   const file = join(dir, "run.command");
+  await writeFile(file, `#!/bin/bash\nrm -rf -- ${shellQuote(dir)}\n${ownerRunScript(proposal)}`, { mode: 0o700 }).catch(async (error: unknown) => {
+    await discardOwnerCommandFile(file);
+    throw new OwnerRunNotStartedError(error);
+  });
+  return file;
+}
+
+/** Removes a script {@link writeOwnerCommandFile} wrote that will not be opened. */
+export async function discardOwnerCommandFile(file: string): Promise<void> {
+  await rm(dirname(file), { recursive: true, force: true });
+}
+
+/**
+ * Opens a {@link writeOwnerCommandFile} script in Terminal.app, starting `open` before its first await. Output and exit
+ * are not observed. Fails with {@link OwnerRunNotStartedError} only when Terminal cannot have opened it (`open` never started).
+ */
+export async function openOwnerCommandInTerminal(file: string, open: (file: string) => Promise<void> = openInTerminal): Promise<OwnerRunResult> {
   try {
-    await writeFile(file, `#!/bin/bash\nrm -rf -- ${shellQuote(dir)}\n${ownerRunScript(proposal)}`, { mode: 0o700 });
     await open(file);
   } catch (error) {
-    await rm(dir, { recursive: true, force: true });
+    await discardOwnerCommandFile(file);
     throw error;
   }
   return { status: "terminal opened" };
@@ -96,7 +187,14 @@ export async function openOwnerCommandInTerminal(proposal: OwnerRunProposal, ope
 function openInTerminal(file: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn("/usr/bin/open", ["-b", "com.apple.Terminal", file], { stdio: "ignore" });
-    child.once("error", reject);
+    let started = false;
+    child.once("spawn", () => {
+      started = true;
+    });
+    // Before "spawn", `open` never ran; after it, a failure cannot prove Terminal did not open the file.
+    child.once("error", (error) => {
+      reject(started ? error : new OwnerRunNotStartedError(error));
+    });
     child.once("close", (code) => {
       if (code === 0) resolve();
       else reject(new Error(`open exited with ${String(code)}`));

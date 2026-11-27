@@ -14,6 +14,7 @@ import {
   type AskUserQuestionRecord,
   type AskUserSubmission,
   type PendingAskUser,
+  type SessionRef,
   askAnswerSelection,
   askBooleanLabel,
   hiddenAskQuestionIds,
@@ -36,6 +37,7 @@ import {
   type AskDraftAnswers,
 } from "../askDrafts";
 import "./FormattedText";
+import type { OwnerRunTarget } from "./OwnerRunDialog";
 import { AskMarkdownField } from "./AskMarkdownField";
 import { livePreviewStyles } from "./workbenchFilesEditor";
 import { stylesheetIntegrationCapability } from "../plugins/styles";
@@ -98,6 +100,10 @@ export class AskUserCard extends LitElement {
   /** Machine-scoped session cache key used by the ask draft store. */
   @property({ attribute: false }) draftSessionId = "";
   @property({ attribute: false }) onSubmit?: AskUserSubmitCallback;
+  /** This machine's Chat: pi-run blocks in the agent's context and question details get the Chat's Review button. */
+  @property({ attribute: false }) ownerRunSession: { session: SessionRef; machineId: string } | undefined;
+  /** The Chat's host records who wrote a set's context (capability owner-run): only then may the agent's context blocks run. */
+  @property({ attribute: false }) contextOwnerRuns = false;
   /** Lets file links in the context open in the Files pane, as they do in the Chat. */
   @property({ attribute: false, hasChanged: workspaceContextChanged }) workspaceContext: MarkdownWorkspaceContext | undefined;
   /** The Chat's content renderers (Mermaid), so context and details draw diagrams like Chat messages. */
@@ -191,7 +197,7 @@ export class AskUserCard extends LitElement {
           }
           <slot name="actions"></slot>
         </header>
-        ${this.renderContextEditor(ask.context)}
+        ${this.renderContextEditor(ask)}
         <form class="ask-form" @submit=${(event: SubmitEvent) => {
           this.handleSubmit(event, ask);
         }}>
@@ -252,7 +258,8 @@ export class AskUserCard extends LitElement {
    * The open set's context, editable from the start in the Markdown field styled as the read text. Diagrams and diffs
    * are drawn in place, as the read view draws them, until the user clicks into one to edit its source.
    */
-  private renderContextEditor(context: string | undefined): TemplateResult {
+  private renderContextEditor(ask: PendingAskUser): TemplateResult {
+    const { context } = ask;
     // An absent context (cleared by a partial send) stays an empty field the user can write a new one into.
     const text = this.editedContext ?? context ?? "";
     if (this.contextFolded && text.trim() !== "") {
@@ -273,7 +280,7 @@ export class AskUserCard extends LitElement {
     }
     return html`
       <div class="ask-context">
-        <ask-markdown-field class="context-editor" .label=${"Context (editable)"} .maxLength=${ASK_USER_CONTEXT_MAX_LENGTH} .workspaceContext=${this.workspaceContext} .contentRendering=${this.contentRendering} .renderFences=${true} .value=${text} @ask-field-input=${this.changeContext}></ask-markdown-field>
+        <ask-markdown-field class="context-editor" .label=${"Context (editable)"} .maxLength=${ASK_USER_CONTEXT_MAX_LENGTH} .workspaceContext=${this.workspaceContext} .contentRendering=${this.contentRendering} .renderFences=${true} .ownerRun=${this.ownerRunTarget(ask)} .runnableText=${this.contextOwnerRuns && ask.contextFromAgent === true && ask.contextEdited !== true ? context : undefined} .value=${text} @ask-field-input=${this.changeContext}></ask-markdown-field>
         ${
           this.editedContext === undefined
             ? null
@@ -340,7 +347,8 @@ export class AskUserCard extends LitElement {
           <span class="question-number">${String(number)}.</span>
           <span>${question.question} <code class="question-ref" title="Reference for this question">${askQuestionRef(ask.askId, question.id)}</code></span>
         </legend>
-        ${this.renderDetail(question.detail, detailId)}
+        ${this.renderDetail(question.detail, detailId, this.ownerRunTarget(ask, question.id))}
+        ${this.renderReconfirm(question, answer)}
         ${
           (question.kind ?? "choice") !== "choice"
             ? this.renderTypedField(question, index, answer)
@@ -408,19 +416,22 @@ export class AskUserCard extends LitElement {
     const id = this.otherInputId(index);
     if (question.kind === "boolean") {
       const on = answer?.value === true;
+      // Nothing is preselected: an untouched switch reads as unanswered, not as its off label.
+      const unset = typeof answer?.value !== "boolean";
       // Words, once opened, ride along with the switch; non-blank they replace its value, as a choice's Custom answer does.
       const words = answer?.otherText;
       const keep = (): AskDraftAnswer => ({ values: [], ...(answer?.value === undefined ? {} : { value: answer.value }) });
       return html`
         <div class="boolean-field">
           <label class=${`typed-field switch${(words ?? "").trim() === "" ? "" : " overridden"}`}>
-            <input id=${id} type="checkbox" role="switch" aria-label=${question.question} .checked=${on} @change=${(event: Event) => {
+            <input id=${id} type="checkbox" role="switch" aria-label=${question.question} .checked=${on} .indeterminate=${unset} @change=${(event: Event) => {
               if (event.currentTarget instanceof HTMLInputElement)
                 this.setAnswer(question, { values: [], value: event.currentTarget.checked, ...(words === undefined ? {} : { otherText: words }) });
             }} />
             <span class="switch-track" aria-hidden="true"></span>
-            <span class="switch-state" aria-hidden="true">${askBooleanLabel(question, on)}</span>
+            <span class="switch-state" aria-hidden="true">${unset ? "Not answered" : askBooleanLabel(question, on)}</span>
           </label>
+          ${this.renderSuggestion(question)}
           ${
             words === undefined
               ? html`<button class="answer-in-words" type="button" @click=${() => {
@@ -475,8 +486,40 @@ export class AskUserCard extends LitElement {
       <div class="typed-field">
         ${question.kind === "text" ? this.renderWithImages({ kind: "question", id: question.id }, "this answer", field) : field}
         ${errorId === undefined ? null : html`<p class="field-error" id=${errorId}>${error?.replace(/^m/u, "M")}</p>`}
+        ${this.renderSuggestion(question)}
       </div>
     `;
+  }
+
+  /** An older panel's draft value that may have been its preselection: named for the user to keep, never sent unless kept. */
+  private renderReconfirm(question: AskUserQuestion, answer: AskDraftAnswer | undefined): TemplateResult | null {
+    const ambiguous = answer?.reconfirm;
+    if (ambiguous === undefined) return null;
+    const shown = [
+      ...ambiguous.values.map((value) => this.optionLabel(question, value)),
+      ...(ambiguous.value === undefined ? [] : [typeof ambiguous.value === "boolean" ? askBooleanLabel(question, ambiguous.value) : ambiguous.value]),
+    ].join(", ");
+    const keep = (): void => {
+      const { reconfirm: _ambiguous, ...rest } = answer ?? { values: [] };
+      this.setAnswer(question, {
+        ...rest,
+        values:
+          question.multiple === true
+            ? [...new Set([...rest.values, ...ambiguous.values])]
+            : ambiguous.values.length > 0
+              ? ambiguous.values.slice(0, 1)
+              : rest.values,
+        ...(ambiguous.value === undefined ? {} : { value: ambiguous.value }),
+      });
+    };
+    return html`<p class="draft-reconfirm" role="note">An earlier draft had “${shown}”, which an older panel may have preset; it is not sent unless you keep it. <button type="button" class="keep-draft" @click=${keep}>Keep</button></p>`;
+  }
+
+  /** The agent's `default` is a suggestion shown beside the field, never a prefilled answer. */
+  private renderSuggestion(question: AskUserQuestion): TemplateResult | null {
+    const suggested = question.default;
+    if (suggested === undefined) return null;
+    return html`<p class="field-suggestion">Suggested: ${typeof suggested === "boolean" ? askBooleanLabel(question, suggested) : String(suggested)}</p>`;
   }
 
   /** What a question's field answers: Undo never crosses into another ask or another wording of the question. */
@@ -513,10 +556,17 @@ export class AskUserCard extends LitElement {
   }
 
   /** A question's Markdown detail, in body text like the context. */
-  private renderDetail(detail: string | undefined, id?: string): TemplateResult | null {
+  private renderDetail(detail: string | undefined, id?: string, ownerRun?: OwnerRunTarget): TemplateResult | null {
     return detail === undefined
       ? null
-      : html`<formatted-text class="question-detail" id=${ifDefined(id)} fold-media diff-views .contentRendering=${this.contentRendering} .workspaceContext=${this.workspaceContext} .text=${detail}></formatted-text>`;
+      : html`<formatted-text class="question-detail" id=${ifDefined(id)} fold-media diff-views .contentRendering=${this.contentRendering} .workspaceContext=${this.workspaceContext} .ownerRun=${ownerRun} .text=${detail}></formatted-text>`;
+  }
+
+  /** Pi-run blocks the agent wrote in this open set run through the Chat's Review dialog and route, named by the set at the revision shown and their field: the context, or question `questionId`'s detail. */
+  private ownerRunTarget(ask: PendingAskUser, questionId?: string): OwnerRunTarget | undefined {
+    return this.ownerRunSession === undefined
+      ? undefined
+      : { ...this.ownerRunSession, askId: ask.askId, revision: ask.revision, ...(questionId === undefined ? {} : { questionId }) };
   }
 
   private renderPartialSubmitConfirmation(ask: PendingAskUser, unanswered: AskUserQuestion[]): TemplateResult {
@@ -1382,6 +1432,10 @@ export class AskUserCard extends LitElement {
     .switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--pi-surface); transition: transform 0.15s; }
     .switch input:checked + .switch-track { background: var(--pi-accent); }
     .switch input:checked + .switch-track::after { transform: translateX(16px); }
+    .switch input:indeterminate + .switch-track::after { transform: translateX(8px); }
+    .field-suggestion { margin: 2px 0 0; color: var(--pi-muted); font-size: 12px; }
+    .draft-reconfirm { margin: 4px 0; padding: 4px 8px; border: 1px solid var(--pi-warning-border, var(--pi-border)); border-radius: 6px; background: var(--pi-warning-surface, transparent); font-size: 12px; }
+    .draft-reconfirm .keep-draft { margin-left: 6px; font: inherit; }
     .switch input:focus-visible + .switch-track { outline: 2px solid var(--pi-accent); outline-offset: 2px; }
     .boolean-field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 4px; }
     .boolean-field > .switch { margin-top: 0; }

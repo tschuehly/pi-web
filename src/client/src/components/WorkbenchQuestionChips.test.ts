@@ -154,7 +154,8 @@ describe("WorkbenchQuestionChips", () => {
     expect(first?.shadowRoot?.querySelector(".ask-context ask-markdown-field.context-editor")).not.toBeNull();
     expect(text(first)).toContain("abc.db");
     expect(text(first)).toContain("Postgres Recommended");
-    expect(first?.shadowRoot?.querySelector<HTMLInputElement>('input[value="pg"]')?.checked).toBe(true);
+    // Marked, never preselected.
+    expect(first?.shadowRoot?.querySelector<HTMLInputElement>('input[value="pg"]')?.checked).toBe(false);
     expect(text(first)).toContain("Custom");
     expect(text(first)).toContain("updated 5 min ago");
     expect(text(second)).toContain("may be stale");
@@ -596,5 +597,16 @@ describe("WorkbenchQuestionChips", () => {
     chips.status = { ...running, capabilities: ["ask-images"] };
     await chips.updateComplete;
     expect(cards(chips)[0]?.imagesEnabled).toBe(true);
+  });
+
+  it("lets the agent's context blocks run only on a host that reports owner-run, which records who wrote the context; a legacy Chat's never do", async () => {
+    const { chips } = await mount([ask("abc-1")], (each) => {
+      each.status = running;
+    });
+    await openWith(chips);
+    expect(cards(chips)[0]?.contextOwnerRuns).toBe(false);
+    chips.status = { ...running, capabilities: ["owner-run"] };
+    await chips.updateComplete;
+    expect(cards(chips)[0]?.contextOwnerRuns).toBe(true);
   });
 });

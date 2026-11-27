@@ -15,16 +15,46 @@ import {
   forkDurableHost,
 } from "./durableChatService.js";
 import { SessionRuntimeLocator } from "./sessionRuntimeLocator.js";
+import { openOwnerCommandInTerminal, OwnerRunNotStartedError } from "./ownerRuns.js";
 import { SessionNotificationStore } from "./sessionNotificationStore.js";
 import { WorkstreamLaunchStore } from "./workstreamLaunchStore.js";
 import { SESSION_TITLE_SYSTEM_PROMPT } from "./sessionNameGenerator.js";
 import type { DurableChatResourceSet, DurableContributedResources } from "./durableChatResources.js";
 import type { PendingAskUser } from "../../shared/apiTypes.js";
 
+/** Runs while the owner-run claim file is written: after the owner's Allow, before the launch. */
+const claimWrite = vi.hoisted(() => {
+  const hook: { during?: (() => void) | undefined } = {};
+  return hook;
+});
+/** Runs while a Terminal run's script file is written. */
+const scriptWrite = vi.hoisted(() => {
+  const hook: { during?: (() => void) | undefined; files: string[] } = { files: [] };
+  return hook;
+});
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const writeFile: typeof actual.writeFile = async (...args) => {
+    const [file] = args;
+    if (typeof file === "string" && file.includes("owner-runs")) claimWrite.during?.();
+    if (typeof file === "string" && file.endsWith("run.command")) {
+      scriptWrite.files.push(file);
+      scriptWrite.during?.();
+    }
+    return actual.writeFile(...args);
+  };
+  return { ...actual, writeFile };
+});
+
 // The Terminal run button opens Terminal.app; these tests only see what happens after it opened.
 vi.mock("./ownerRuns.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./ownerRuns.js")>()),
-  openOwnerCommandInTerminal: vi.fn(() => Promise.resolve({ status: "terminal opened" })),
+  // Its script would delete itself in Terminal; nothing runs it here.
+  openOwnerCommandInTerminal: vi.fn(async (file: string) => {
+    const [{ rm: remove }, { dirname }] = await Promise.all([import("node:fs/promises"), import("node:path")]);
+    await remove(dirname(file), { recursive: true, force: true });
+    return { status: "terminal opened" };
+  }),
 }));
 
 const status = {
@@ -3033,19 +3063,46 @@ describe("the owner's run button", () => {
           : request.method === "status"
             ? status
             : null;
-    const made = await service(
-      () => {
-        const host = new FakeHost(DURABLE_HOST_PROTOCOL, capabilities);
-        host.answer = answer;
-        return host;
-      },
-      undefined,
-      confirm === null ? {} : { confirm },
-    );
+    const makeHost = () => {
+      const host = new FakeHost(DURABLE_HOST_PROTOCOL, capabilities);
+      host.answer = answer;
+      return host;
+    };
+    const made = await service(makeHost, undefined, confirm === null ? {} : { confirm });
     const chat = await made.durable.start(cwd);
-    return { ...made, ref: { id: chat.id, cwd: chat.cwd }, cwd, proposal: { mode, cwd, command } };
+    /** The daemon restarted: a new service on the same data directory, its hosts launched afresh. */
+    const restart = (again: ((text: string) => Promise<boolean>) | undefined = confirm ?? undefined) =>
+      new DurableChatService({
+        locator: new SessionRuntimeLocator(made.root),
+        events: made.hub,
+        launch: () => {
+          const host = makeHost();
+          made.launched.push(host);
+          return host;
+        },
+        storesDir: join(made.root, "durable"),
+        ...(again === undefined ? {} : { confirm: again }),
+      });
+    return { ...made, ref: { id: chat.id, cwd: chat.cwd }, cwd, proposal: { mode, cwd, command }, restart };
   }
   const runs = (launched: FakeHost[]) => launched.flatMap((host) => host.requests.filter((request) => request.method === "ownerRun"));
+  /** Open set ask-1 showing `context` on every host, whose transcript records the agent posting it with `agentContext`. */
+  const openAsk = (launched: FakeHost[], context: string, agentContext: string, revision = "r1", questions: unknown[] = []) => {
+    const pendingAsks = [{ askId: "ask-1", askedAt: "", updatedAt: "", revision, turnsSinceUpdate: 0, context, contextFromAgent: true, questions }];
+    const messages = [
+      { entryId: "c", role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "ask_user", arguments: { context: agentContext } }] },
+      { entryId: "r", role: "toolResult", toolCallId: "call-1", toolName: "ask_user", isError: false, content: [], details: { ask: { askId: "ask-1" } } },
+    ];
+    for (const host of launched) {
+      const previous = host.answer;
+      host.answer = (request) =>
+        request.method === "status"
+          ? { ...status, pendingAsks }
+          : request.method === "transcript"
+            ? { messages, partial: null, status: { ...status, pendingAsks } }
+            : previous(request);
+    }
+  };
 
   it("two confirmations at once start it once, as the host's background job: the guarded script in its folder, named by the proposal", async () => {
     const { durable, launched, ref, proposal, cwd } = await proposing("pwd; exit 7");
@@ -3088,25 +3145,242 @@ describe("the owner's run button", () => {
     expect(prompt?.params?.["operationId"]).toEqual(expect.stringMatching(/^owner-run:/));
   });
 
+  it("runs a block of the agent's context in an open question set, named by the set, through the same confirmation", async () => {
+    const asked: string[] = [];
+    const { durable, launched, ref, proposal, cwd } = await proposing("pwd", {
+      confirm: (text) => {
+        asked.push(text);
+        return Promise.resolve(true);
+      },
+    });
+    const context = `\`\`\`pi-run cwd="${cwd}"\npwd\n\`\`\`\n`;
+    openAsk(launched, context, context);
+    await expect(durable.ownerRun(ref, { askId: "ask-2", revision: "r1", block: 0 }, proposal)).rejects.toThrow("No open question set");
+    await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, proposal)).resolves.toEqual({ status: "started" });
+    expect(asked).toHaveLength(1);
+    expect(runs(launched)).toHaveLength(1);
+  });
+
+  it("refuses a context an older host saved from the user's edit without contextEdited, even in Terminal mode on a host without run buttons", async () => {
+    const asked: string[] = [];
+    const { durable, launched, ref, cwd } = await proposing("pwd", {
+      capabilities: [],
+      confirm: (text) => {
+        asked.push(text);
+        return Promise.resolve(true);
+      },
+    });
+    const agent = `\`\`\`pi-run cwd="${cwd}"\npwd\n\`\`\`\n`;
+    const edited = `\`\`\`pi-run terminal cwd="${cwd}"\necho owner-edited\n\`\`\`\n`;
+    openAsk(launched, edited, agent);
+    await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, { mode: "terminal", cwd, command: "echo owner-edited" })).rejects.toThrow(
+      "agent wrote",
+    );
+    expect(asked).toEqual([]);
+  });
+
+  for (const change of ["withdrawn", "revised"] as const) {
+    it(`a set ${change} while the native dialog is open runs nothing after Allow, and a dialog for an older revision fails closed`, async () => {
+      const hook: { during?: () => void } = {};
+      const asked: string[] = [];
+      const { durable, launched, ref, proposal, cwd } = await proposing("pwd", {
+        confirm: (text) => {
+          asked.push(text);
+          hook.during?.();
+          return Promise.resolve(true);
+        },
+      });
+      const context = `\`\`\`pi-run cwd="${cwd}"\npwd\n\`\`\`\n`;
+      openAsk(launched, context, context);
+      // The browser showed r0; the host is already at r1: refused before any dialog.
+      await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r0", block: 0 }, proposal)).rejects.toThrow("changed since");
+      expect(asked).toEqual([]);
+      hook.during = () => {
+        if (change === "withdrawn") {
+          for (const host of launched)
+            host.answer = (request) =>
+              request.method === "transcript" ? { messages: [], partial: null, status } : request.method === "status" ? status : null;
+        } else openAsk(launched, context, context, "r2");
+      };
+      await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, proposal)).rejects.toThrow(
+        change === "withdrawn" ? "No open question set" : "changed since",
+      );
+      expect(asked).toHaveLength(1);
+      expect(runs(launched)).toEqual([]);
+    });
+  }
+
+  for (const mode of ["run", "terminal"] as const) {
+    it(`a ${mode} pi-run runs once across a daemon restart: the claim is kept on disk before the launch`, async () => {
+      const { durable, launched, ref, proposal, restart } = await proposing("echo once", { mode });
+      await expect(durable.ownerRun(ref, "a1", proposal)).resolves.toEqual({ status: mode === "run" ? "started" : "terminal opened" });
+      const asked: string[] = [];
+      const again = restart((text) => {
+        asked.push(text);
+        return Promise.resolve(true);
+      });
+      await expect(again.ownerRun(ref, "a1", proposal)).rejects.toThrow("already ran");
+      expect(asked).toEqual([]);
+      expect(runs(launched)).toHaveLength(mode === "run" ? 1 : 0);
+    });
+  }
+
   it("refuses a host without run buttons before anything starts", async () => {
     const { durable, launched, ref, proposal } = await proposing("true", { capabilities: [] });
     await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("Run buttons");
     expect(runs(launched)).toEqual([]);
   });
 
-  it("a launch the host refused can be confirmed again, under the same operation", async () => {
-    let refuse = true;
-    const { durable, launched, ref, proposal } = await proposing("true", {
+  it("a launch whose outcome is unknown (an error reply, a lost reply) keeps the run-once claim, across a restart too", async () => {
+    const { durable, launched, ref, proposal, restart } = await proposing("true", {
       launch: () => {
-        if (refuse) throw new Error("Working directory does not exist");
-        return { jobId: "job-1" };
+        throw new Error("Durable host exited (SIGKILL)");
       },
     });
-    await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("Working directory does not exist");
-    refuse = false;
-    await expect(durable.ownerRun(ref, "a1", proposal)).resolves.toEqual({ status: "started" });
-    const [first, second] = runs(launched);
-    expect(second?.params?.["operationId"]).toBe(first?.params?.["operationId"]);
+    await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("Durable host exited");
+    await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("already ran");
+    await expect(restart().ownerRun(ref, "a1", proposal)).rejects.toThrow("already ran");
+    expect(runs(launched)).toHaveLength(1);
+  });
+
+  it("a Terminal launch keeps its claim unless the error proves nothing opened", async () => {
+    const opened = vi.mocked(openOwnerCommandInTerminal);
+    const { durable, ref, proposal } = await proposing("sudo true", { mode: "terminal" });
+    opened.mockRejectedValueOnce(new OwnerRunNotStartedError(new Error("spawn /usr/bin/open ENOENT")));
+    await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("ENOENT");
+    // Nothing opened: it can be confirmed again. `open` failing after it started may have opened Terminal: kept.
+    opened.mockRejectedValueOnce(new Error("open exited with 1"));
+    await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("open exited with 1");
+    await expect(durable.ownerRun(ref, "a1", proposal)).rejects.toThrow("already ran");
+  });
+
+  for (const mode of ["run", "terminal"] as const) {
+    it(`a set the agent withdraws while the ${mode} run's claim is written runs nothing: the set is read again just before the launch`, async () => {
+      const opened = vi.mocked(openOwnerCommandInTerminal);
+      opened.mockClear();
+      const { durable, launched, ref, proposal, cwd } = await proposing("pwd", { mode });
+      const context = `\`\`\`pi-run${mode === "terminal" ? " terminal" : ""} cwd="${cwd}"\npwd\n\`\`\`\n`;
+      openAsk(launched, context, context);
+      claimWrite.during = () => {
+        claimWrite.during = undefined;
+        for (const host of launched)
+          host.answer = (request) => (request.method === "transcript" ? { messages: [], partial: null, status } : request.method === "status" ? status : null);
+      };
+      await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, proposal)).rejects.toThrow("No open question set");
+      expect(runs(launched)).toEqual([]);
+      expect(opened).not.toHaveBeenCalled();
+    });
+  }
+
+  it("the owner's own close of the set during the claim write is ordered against the launch: never a launch after the close", async () => {
+    const { durable, launched, ref, proposal, cwd } = await proposing("pwd");
+    const context = `\`\`\`pi-run cwd="${cwd}"\npwd\n\`\`\`\n`;
+    openAsk(launched, context, context);
+    let closing: Promise<unknown> | undefined;
+    claimWrite.during = () => {
+      claimWrite.during = undefined;
+      closing = durable.cancelAsk(ref, "ask-1", "op-cancel");
+      for (const host of launched) {
+        const previous = host.answer;
+        // The host closes the set when it receives closeAsk.
+        host.answer = (request) => {
+          if (request.method !== "closeAsk") return previous(request);
+          host.answer = (next) => (next.method === "transcript" ? { messages: [], partial: null, status } : next.method === "status" ? status : previous(next));
+          return { result: "closed", outcome: request.params?.["outcome"] };
+        };
+      }
+    };
+    const result = await durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, proposal).catch((error: unknown) => error);
+    await closing;
+    const order = launched.flatMap((host) => host.requests.map((request) => request.method)).filter((method) => method === "ownerRun" || method === "closeAsk");
+    expect(order[0]).toBe(result instanceof Error ? "closeAsk" : "ownerRun");
+    expect(order).not.toEqual(["closeAsk", "ownerRun"]);
+  });
+
+  it("identical blocks are claimed apart by field and place, and a claim outlives an unrelated revision of the set", async () => {
+    const { durable, launched, ref, proposal, cwd } = await proposing("git status --short");
+    const one = `\`\`\`pi-run cwd="${cwd}"\ngit status --short\n\`\`\`\n`;
+    // Before and after a change: the same command twice in q1's detail, and once more in q2's.
+    const questions = [
+      { id: "q1", question: "Before and after?", detail: `${one}\n${one}`, options: [] },
+      { id: "q2", question: "Again?", detail: one, options: [] },
+    ];
+    openAsk(launched, "No blocks here.", "No blocks here.", "r1", questions);
+    const at = (questionId: string, block: number, revision = "r1") => ({ askId: "ask-1", revision, questionId, block });
+    await expect(durable.ownerRun(ref, at("q1", 0), proposal)).resolves.toEqual({ status: "started" });
+    await expect(durable.ownerRun(ref, at("q1", 1), proposal)).resolves.toEqual({ status: "started" });
+    await expect(durable.ownerRun(ref, at("q2", 0), proposal)).resolves.toEqual({ status: "started" });
+    expect(runs(launched)).toHaveLength(3);
+    // The agent confirms the set (a new revision, same blocks): each block still ran.
+    openAsk(launched, "No blocks here.", "No blocks here.", "r2", questions);
+    await expect(durable.ownerRun(ref, at("q1", 1, "r2"), proposal)).rejects.toThrow("already ran");
+    expect(runs(launched)).toHaveLength(3);
+  });
+
+  it("a set the agent withdraws while the Terminal script is written opens nothing: the script is written before the last check", async () => {
+    const opened = vi.mocked(openOwnerCommandInTerminal);
+    opened.mockClear();
+    scriptWrite.files = [];
+    const { durable, launched, ref, proposal, cwd } = await proposing("pwd", { mode: "terminal" });
+    const context = `\`\`\`pi-run terminal cwd="${cwd}"\npwd\n\`\`\`\n`;
+    openAsk(launched, context, context);
+    scriptWrite.during = () => {
+      scriptWrite.during = undefined;
+      for (const host of launched)
+        host.answer = (request) => (request.method === "transcript" ? { messages: [], partial: null, status } : request.method === "status" ? status : null);
+    };
+    await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, proposal)).rejects.toThrow("No open question set");
+    expect(opened).not.toHaveBeenCalled();
+    // The unused script is gone with its folder.
+    expect(scriptWrite.files).toHaveLength(1);
+    await expect(stat(join(scriptWrite.files[0] ?? "", ".."))).rejects.toThrow("ENOENT");
+  });
+
+  it("a Terminal run is admitted in order with history navigation: Terminal never opens after the Chat moved to a branch without the set", async () => {
+    const opened = vi.mocked(openOwnerCommandInTerminal);
+    const { durable, launched, ref, proposal, cwd } = await proposing("pwd", { mode: "terminal", capabilities: ["owner-run", "tree"] });
+    const context = `\`\`\`pi-run terminal cwd="${cwd}"\npwd\n\`\`\`\n`;
+    openAsk(launched, context, context);
+    const order: string[] = [];
+    for (const host of launched) {
+      const previous = host.answer;
+      // The host moves to a branch without the set when it receives navigate.
+      host.answer = (request) => {
+        if (request.method !== "navigate") return previous(request);
+        order.push("navigate");
+        host.answer = (next) => (next.method === "transcript" ? { messages: [], partial: null, status } : next.method === "status" ? status : previous(next));
+        return {};
+      };
+    }
+    let navigating: Promise<unknown> | undefined;
+    opened.mockImplementationOnce(async () => {
+      // The owner navigates while Terminal's launch is under way (its script being written, Terminal opening).
+      navigating = durable.navigateTree(ref, { targetId: "e1", expectedLeafId: "e2", summary: { mode: "none" } });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      order.push("terminal");
+      return { status: "terminal opened" };
+    });
+    const result = await durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, proposal).catch((error: unknown) => error);
+    await navigating;
+    expect(result).toEqual({ status: "terminal opened" });
+    expect(order).toEqual(["terminal", "navigate"]);
+  });
+
+  it("on a host that does not record who wrote the context, a context block never runs, even for Terminal; a question detail's does", async () => {
+    const asked: string[] = [];
+    const { durable, launched, ref, cwd } = await proposing("pwd", {
+      capabilities: [],
+      confirm: (text) => {
+        asked.push(text);
+        return Promise.resolve(true);
+      },
+    });
+    const agent = `\`\`\`pi-run terminal cwd="${cwd}"\nls\n\`\`\`\n`;
+    openAsk(launched, agent, agent, "r1", [{ id: "q1", question: "Run?", detail: agent, options: [] }]);
+    const wanted = { mode: "terminal", cwd, command: "ls" };
+    await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", block: 0 }, wanted)).rejects.toThrow("agent wrote");
+    expect(asked).toEqual([]);
+    await expect(durable.ownerRun(ref, { askId: "ask-1", revision: "r1", questionId: "q1", block: 0 }, wanted)).resolves.toEqual({ status: "terminal opened" });
   });
 
   it("starts only after the owner allows a native dialog naming the exact folder and command", async () => {
