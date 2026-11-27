@@ -5888,10 +5888,10 @@ describe("Workbench Chat controls", () => {
     if (promptEditor === null) throw new Error("Prompt editor was not rendered");
     await promptEditor.updateComplete;
     expect(promptEditor.showUsage).toBe(true);
-    const controls = promptEditor.shadowRoot?.querySelector("working-mode-controls");
-    expect(controls).not.toBeNull();
-    expect(controls?.nextElementSibling?.classList.contains("composer-actions")).toBe(true);
-    expect(controls?.nextElementSibling?.querySelector(".send-button")).not.toBeNull();
+    const rowActions = promptEditor.shadowRoot?.querySelector(".actions");
+    if (!rowActions) throw new Error("Composer action row was not rendered");
+    expect(rowActions.querySelector("working-mode-controls")).not.toBeNull();
+    expect(rowActions.querySelector(".composer-actions .send-button")).not.toBeNull();
   });
 });
 
