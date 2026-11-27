@@ -2154,6 +2154,13 @@ export class WorkbenchApp extends LitElement {
       session = started;
       // Known before the Workstream lookup names the tab, so even an immediate first request orients for it.
       this.workstreamChats.add(session.id);
+      if (session.starting === true) {
+        // The Chat is already open; the Workstream confirms it only once its host runs, as when creation waited for it.
+        this.updateUrl();
+        await this.updateComplete;
+        if (this.selectedChatIs(session.id, machineId)) await this.focusChatComposer();
+        await api.status(session, machineId);
+      }
     } catch (error) {
       const prefix =
         detail.sessionId === undefined
@@ -2163,9 +2170,11 @@ export class WorkbenchApp extends LitElement {
       return;
     }
 
-    this.updateUrl();
-    await this.updateComplete;
-    if (this.selectedChatIs(session.id, machineId)) await this.focusChatComposer();
+    if (session.starting !== true) {
+      this.updateUrl();
+      await this.updateComplete;
+      if (this.selectedChatIs(session.id, machineId)) await this.focusChatComposer();
+    }
     try {
       const confirmationContext = this.workstreamServiceContext ?? workstreamContext;
       const snapshot = await inspectWorkstream(confirmationContext, detail.workstreamId);

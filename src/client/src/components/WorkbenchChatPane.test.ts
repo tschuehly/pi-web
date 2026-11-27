@@ -217,3 +217,32 @@ it("shows a failed Stop (or any failed action) of this Chat in its pane until di
   await pane.updateComplete;
   expect(pane.querySelector(".chat-error")).toBeNull();
 });
+
+it("holds Send with a Starting… hint while a new Chat's host starts, keeps the typed text, and sends once its status arrives", async () => {
+  const { pane, runtime, editor } = await mountPane("");
+  runtime.patch({ selectedSession: { ...session, starting: true }, status: undefined });
+  await pane.updateComplete;
+  editor.replaceText("typed early");
+  await editor.updateComplete;
+  const send = editor.shadowRoot?.querySelector<HTMLButtonElement>(".send-button");
+  expect(send?.disabled).toBe(true);
+  expect(editor.shadowRoot?.querySelector(".mode-hint")?.textContent).toBe("Starting…");
+  expect(editor.disabled).toBe(false);
+  runtime.patch({
+    status: {
+      sessionId: session.id,
+      isStreaming: false,
+      isCompacting: false,
+      isBashRunning: false,
+      pendingMessageCount: 0,
+      queuedMessages: [],
+      cost: 0,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  });
+  await pane.updateComplete;
+  await editor.updateComplete;
+  expect(send?.disabled).toBe(false);
+  expect(editor.shadowRoot?.querySelector(".mode-hint")).toBeNull();
+  expect(editor.view?.state.doc.toString()).toBe("typed early");
+});

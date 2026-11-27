@@ -169,6 +169,8 @@ export class PromptEditor extends LitElement {
   @property({ attribute: false }) onToggleActivity?: () => void;
   @property({ type: Boolean }) activityExpanded = false;
   @property({ type: Boolean }) sending = false;
+  /** The Chat's host is still starting: typing stays open, Send waits. */
+  @property({ type: Boolean }) starting = false;
   @property({ attribute: false }) promptChips: readonly StagedPromptChip[] = [];
   @property({ attribute: false }) onRemoveChip?: (chip: StagedPromptChip) => void;
   @property({ attribute: false }) onSend?: PromptSendHandler;
@@ -294,7 +296,7 @@ export class PromptEditor extends LitElement {
   }
 
   private get busy(): boolean {
-    return this.disabled || this.sending || this.chipSendingKey === this.composerKey();
+    return this.disabled || this.sending || this.starting || this.chipSendingKey === this.composerKey();
   }
 
   protected override updated(changed: PropertyValues) {
@@ -392,6 +394,7 @@ export class PromptEditor extends LitElement {
           </div>
           ${shellBlocked ? html`<div class="mode-hint">Shell commands are not available in this Chat yet</div>` : shellMode ? html`<div class="mode-hint">Shell command${shellInputMode.excludeFromContext ? " · excluded from context" : ""}</div>` : null}
           ${this.isCompacting && !shellMode ? html`<div class="mode-hint">Compacting history · message will be queued</div>` : null}
+          ${this.starting ? html`<div class="mode-hint" role="status">Starting…</div>` : null}
           ${this.renderPromptChips()}
           ${this.dense ? null : this.renderAttachments()}
           <autocomplete-menu .onClose=${() => {
@@ -1251,7 +1254,7 @@ export class PromptEditor extends LitElement {
   }
 
   private send(streamingBehavior?: "steer" | "followUp") {
-    if (this.disabled || this.sending || this.chipSendingKey === this.composerKey()) return;
+    if (this.busy) return;
     if (this.promptChips.length === 0 && this.currentInputMode.kind === "shell" && !chatSupports(this.status, "shell")) return;
     if (this.pendingImageReferences.length > 0) {
       this.attachmentError = "Wait for image attachments to finish loading.";

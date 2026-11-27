@@ -69,7 +69,8 @@ export function createRuntimeRoutedSessionService(legacy: SessionRouteService, d
       [...(await legacy.listRecent(limit)), ...durable.listAll()].sort((left, right) => right.modified.localeCompare(left.modified)).slice(0, limit),
     start: (cwd, options) =>
       (options?.runtime ?? defaultRuntime) === "durable"
-        ? durable.start(cwd, options?.startupToken)
+        ? // The browser opens the Chat while its host starts; its first read waits for the host.
+          durable.start(cwd, options?.startupToken, false)
         : legacy.start(cwd, options?.startupToken === undefined ? undefined : { startupToken: options.startupToken }),
     locate: async (sessionId) => {
       const chat = durable.listAll().find((session) => session.id === sessionId);

@@ -292,6 +292,7 @@ export class WorkbenchChatPane extends LitElement {
             .showUsage=${true}
             .warningCount=${state.status?.warnings?.length ?? 0}
             .sending=${state.sendingPrompts[session.id] === true}
+            .starting=${session.starting === true && state.status === undefined}
             .onSend=${send}
             .onStop=${() => {
               void sessions.stopActiveWork();

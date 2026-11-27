@@ -62,9 +62,10 @@ class FakeHost extends EventEmitter implements DurableHostProcess {
   readonly requests: Request[] = [];
   answer: (request: Request) => unknown = (request) => (request.method === "status" ? status : null);
 
-  constructor(protocol = DURABLE_HOST_PROTOCOL, capabilities?: unknown, ready: object = {}) {
+  constructor(protocol = DURABLE_HOST_PROTOCOL, capabilities?: unknown, ready: object = {}, readyAfter?: Promise<void>) {
     super();
-    queueMicrotask(() => {
+    const announce = readyAfter === undefined ? queueMicrotask : (send: () => void) => void readyAfter.then(send);
+    announce(() => {
       this.emit("message", { ready: { protocol, ...(capabilities === undefined ? {} : { capabilities }), ...ready } });
     });
   }
@@ -156,6 +157,29 @@ describe("Durable Chats", () => {
     const { durable, locator } = await service(() => new FakeHost(DURABLE_HOST_PROTOCOL + 1));
     await expect(durable.start("/work/a")).rejects.toThrow(/protocol 3, this daemon 2/);
     expect(locator.all()).toEqual([]);
+  });
+
+  it("returns a browser-created Chat before its host is ready, and its reads surface a failed start", async () => {
+    let ready!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const { durable, locator } = await service((launch) =>
+      launch === 0 ? new FakeHost(DURABLE_HOST_PROTOCOL, undefined, {}, gate) : new FakeHost(DURABLE_HOST_PROTOCOL + 1),
+    );
+    const chat = await durable.start("/work/a", undefined, false);
+    expect(chat.starting).toBe(true);
+    const status = durable.status({ id: chat.id, cwd: chat.cwd });
+    ready();
+    await expect(status).resolves.toMatchObject({ sessionId: chat.id });
+    expect(durable.list("/work/a")[0]?.starting).toBeUndefined();
+
+    const failed = await durable.start("/work/a", undefined, false);
+    const ref = { id: failed.id, cwd: failed.cwd };
+    await expect(durable.transcriptSnapshot(ref)).rejects.toThrow(/protocol 3, this daemon 2/);
+    expect(locator.durable(failed.id)).toBeUndefined();
+    // A later read names why, not "Session not found" (which a browser answers by creating another Chat).
+    await expect(durable.status(ref)).rejects.toThrow(/protocol 3, this daemon 2/);
   });
 
   it("forwards host events with sequence numbers and gives a snapshot the watermark of its reply", async () => {

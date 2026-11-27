@@ -576,6 +576,10 @@ export class DurableChatService {
   readonly #notificationGenerations = new Map<string, SessionNotificationGeneration>();
   /** Chats with a title request in flight. */
   readonly #titling = new Set<string>();
+  /** Chats `start` created whose host is not ready yet. */
+  readonly #starting = new Set<string>();
+  /** Why a Chat `start` created and removed did not start, for the browser that already opened it. */
+  readonly #failedStarts = new Map<string, string>();
 
   readonly #skills = new Map<string, DurableChatResourceSet["skillList"]>();
   readonly #templates = new Map<string, NonNullable<DurableChatResourceSet["promptList"]>>();
@@ -615,7 +619,7 @@ export class DurableChatService {
    * between (a failed confirmation, a host that never opened, a daemon that died) stays recoverable: lookup finds its
    * Chat, and a retry with the same token in the same workspace finishes that Chat instead of creating another.
    */
-  async start(cwd: string, startupToken?: string): Promise<ClientSession> {
+  async start(cwd: string, startupToken?: string, waitForHost = true): Promise<ClientSession> {
     const launch = startupToken !== undefined && isWorkstreamLaunchToken(startupToken) ? startupToken : undefined;
     const launches = this.deps.launches;
     const location = canonicalizeStoredCwd(cwd);
@@ -632,14 +636,28 @@ export class DurableChatService {
     }
     const existing = this.deps.locator.durable(id);
     const record = existing ?? this.deps.locator.create(cwd, id);
-    try {
-      await this.#connection(record);
-    } catch (error) {
-      // Only a record this call made: a recovered Chat may already be in use.
-      if (existing === undefined) this.deps.locator.remove(record.id);
-      throw error;
-    }
-    if (launch !== undefined) await launches?.confirm(launch, location, record.id);
+    this.#starting.add(record.id);
+    const opened = this.#connection(record).then(
+      async () => {
+        this.#starting.delete(record.id);
+        if (launch !== undefined) await launches?.confirm(launch, location, record.id);
+      },
+      (error: unknown) => {
+        this.#starting.delete(record.id);
+        // Only a record this call made: a recovered Chat may already be in use.
+        if (existing === undefined) {
+          this.deps.locator.remove(record.id);
+          // shortcut: kept for the daemon's life (one message per failed start), so the opened Chat reads the host's error, not "Session not found".
+          this.#failedStarts.set(record.id, error instanceof Error ? error.message : String(error));
+        }
+        throw error;
+      },
+    );
+    if (waitForHost) await opened;
+    else
+      opened.catch((error: unknown) => {
+        this.deps.logger?.warn({ sessionId: record.id, err: error }, "Durable Chat host did not start");
+      });
     return { ...this.info(this.deps.locator.durable(record.id) ?? record), ...(startupToken === undefined ? {} : { startupToken }) };
   }
 
@@ -700,11 +718,14 @@ export class DurableChatService {
       messageCount: record.messageCount,
       firstMessage: record.firstMessage,
       capabilities: this.#capabilities.get(record.id) ?? [],
+      ...(this.#starting.has(record.id) ? { starting: true } : {}),
     };
   }
 
   #record(ref: SessionRouteRef): DurableChatRecord {
     const record = this.deps.locator.durable(ref.id);
+    const failed = record === undefined ? this.#failedStarts.get(ref.id) : undefined;
+    if (failed !== undefined) throw new Error(failed);
     if (record?.cwd !== ref.cwd) throw new Error("Session not found");
     return record;
   }

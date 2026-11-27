@@ -462,6 +462,7 @@ export function parseSessionInfo(value: unknown): SessionInfo {
     ...(record["archived"] === true ? { archived: true } : {}),
     ...(archivedAt === undefined ? {} : { archivedAt }),
     ...optionalCapabilities(record["capabilities"]),
+    ...(record["starting"] === true ? { starting: true } : {}),
   };
 }
 

@@ -646,6 +646,8 @@ export interface SessionInfo extends SessionRef {
   archivedAt?: string;
   /** Durable Chats: the gated operations this Chat supports (see {@link chatSupports}); absent for legacy Chats. */
   capabilities?: ChatCapability[];
+  /** Durable Chats: created, but its host is not ready yet; the browser holds Send until the Chat's status arrives. */
+  starting?: boolean;
 }
 
 /**
