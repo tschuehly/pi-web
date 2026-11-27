@@ -1,9 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
 import * as pty from "node-pty";
 import type { ServerPluginNoticeInput } from "@jmfederico/pi-web/server-plugin-api";
 
+import { ensureNodePtySpawnHelper } from "./nodePtySpawnHelper.js";
+
 const MAX_REPLAY_BUFFER = 200_000;
+
+function spawnTerminal(...args: Parameters<typeof pty.spawn>): pty.IPty {
+  ensureNodePtySpawnHelper(createRequire(import.meta.url));
+  return pty.spawn(...args);
+}
 
 export type TerminalCommandRunStatus = "queued" | "running" | "succeeded" | "failed";
 
@@ -247,7 +255,7 @@ export class TerminalService {
     record.buffer = trimReplayBuffer(record.buffer + marker);
     record.events.emit("output", marker);
     const shell = process.env["SHELL"] ?? "/bin/bash";
-    record.pty = pty.spawn(shell, interactiveShellArgs(shell), {
+    record.pty = spawnTerminal(shell, interactiveShellArgs(shell), {
       name: "xterm-256color",
       cwd: record.cwd,
       cols: 100,
@@ -289,7 +297,7 @@ export class TerminalService {
     const id = options.id ?? randomUUID();
     const createdAt = new Date().toISOString();
     const shell = process.env["SHELL"] ?? "/bin/bash";
-    const terminal = pty.spawn(shell, options.shellArgs, {
+    const terminal = spawnTerminal(shell, options.shellArgs, {
       name: "xterm-256color",
       cwd: options.cwd,
       cols: options.cols ?? 100,
