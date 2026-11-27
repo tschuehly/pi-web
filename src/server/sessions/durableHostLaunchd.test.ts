@@ -294,13 +294,22 @@ describe.skipIf(process.platform !== "darwin")("Durable hosts as launchd jobs (P
         reject(new Error("host exited"));
       });
     });
-    const argv = readFileSync(join(storeDir, "argv.json"), "utf8");
-    expect(JSON.parse(argv)).toEqual(expect.arrayContaining(["--full-access-sha256", digest]));
-    expect(argv).not.toContain(nonce);
-    const job = execFileSync("launchctl", ["print", `${domain}/${PREFIX}.${record.storeId}`], { encoding: "utf8" });
-    expect(job.includes(digest) && !job.includes(nonce)).toBe(true);
-    expect(readFileSync(join(hostsDir, `${PREFIX}.${record.storeId}.plist`), "utf8")).not.toContain(nonce);
-    host.kill();
+    try {
+      const argv = readFileSync(join(storeDir, "argv.json"), "utf8");
+      expect(JSON.parse(argv)).toEqual(expect.arrayContaining(["--full-access-sha256", digest]));
+      expect(argv).not.toContain(nonce);
+      const job = execFileSync("launchctl", ["print", `${domain}/${PREFIX}.${record.storeId}`], { encoding: "utf8" });
+      expect(job.includes(digest) && !job.includes(nonce)).toBe(true);
+      expect(readFileSync(join(hostsDir, `${PREFIX}.${record.storeId}.plist`), "utf8")).not.toContain(nonce);
+    } finally {
+      const exited = new Promise<void>((resolve) =>
+        host.on("exit", () => {
+          resolve();
+        }),
+      );
+      expect(host.kill()).toBe(true);
+      await exited;
+    }
   }, 60_000);
 
   it("decodes a handshake and messages whose multi-byte characters are split across chunks at any byte", async () => {
@@ -384,7 +393,12 @@ describe.skipIf(process.platform !== "darwin")("Durable hosts as launchd jobs (P
     await new Promise<void>((resolve) => server.listen(socket, resolve));
     process.umask(umask);
     const launch = launchdDurableHost({
-      entry: join(root, "host.mjs"), model: "faux", agentDir: root, labelPrefix: PREFIX, hostsDir, locator,
+      entry: join(root, "host.mjs"),
+      model: "faux",
+      agentDir: root,
+      labelPrefix: PREFIX,
+      hostsDir,
+      locator,
       launchctl: () => Promise.resolve(),
     });
     try {
@@ -398,7 +412,9 @@ describe.skipIf(process.platform !== "darwin")("Durable hosts as launchd jobs (P
           messages.push(message);
           if (messages.length === payload.length + 1) resolve();
         });
-        host.on("exit", () => { reject(new Error("host exited before the reply was fully parsed")); });
+        host.on("exit", () => {
+          reject(new Error("host exited before the reply was fully parsed"));
+        });
       });
       const elapsed = performance.now() - started;
       host.detach?.();
